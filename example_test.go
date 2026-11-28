@@ -3,9 +3,10 @@ package splitroute_test
 import (
 	"context"
 	"fmt"
-	"github.com/djylb/lifecycle"
+	"net/netip"
 	"time"
 
+	"github.com/djylb/lifecycle"
 	"github.com/djylb/splitroute"
 )
 
@@ -17,7 +18,7 @@ func ExampleCompile() {
 		panic(err)
 	}
 	action, _ := rules.Name("build.office.test")
-	fmt.Println(action, rules.Reject)
+	fmt.Println(action, rules.Prefixes(splitroute.Reject))
 	// Output: tunnel [192.0.2.0/24]
 }
 
@@ -46,4 +47,92 @@ func ExampleEngine() {
 	// Output:
 	// [198.18.0.1/32]
 	// false
+}
+
+func ExampleAttachment_Watch() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
+	defer func() { scope.Close(nil); <-scope.Finished() }()
+	engine, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{DNS: splitroute.DNSReal}})
+	if err != nil {
+		panic(err)
+	}
+	if err := engine.Start(scope, splitroute.StartOptions{}); err != nil {
+		panic(err)
+	}
+	port, err := engine.Attach(scope, splitroute.Port{Name: "device"})
+	if err != nil {
+		panic(err)
+	}
+	// The example device installs and reads back IPv4 routes in memory.
+	device := make(map[netip.Prefix]bool)
+	watch, stop := context.WithCancel(ctx)
+	defer stop()
+	port.Watch(watch, func() {
+		plan := port.Plan()
+		clear(device)
+		for _, route := range plan.Routes() {
+			if route.Addr().Is4() {
+				device[route] = true
+			}
+		}
+		generation := plan.Generation
+		for _, route := range plan.Routes() {
+			if route.Addr().Is4() && !device[route] {
+				generation = 0
+			}
+		}
+		port.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: generation})
+		fmt.Println(device[netip.MustParsePrefix("198.18.0.1/32")])
+		stop()
+	})
+	// Output: true
+}
+
+type exampleGuard struct{}
+
+func (exampleGuard) SetBlock(opts splitroute.GuardOptions) error {
+	fmt.Println("block", opts.Block)
+	return nil
+}
+
+func (exampleGuard) Close() error { return nil }
+
+func ExampleEngine_SetEgress() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
+	defer func() { scope.Close(nil); <-scope.Finished() }()
+	engine, err := splitroute.New(splitroute.Config{OnGuard: func(opts splitroute.GuardOptions) (splitroute.Guard, error) {
+		g := exampleGuard{}
+		return g, g.SetBlock(opts)
+	}})
+	if err != nil {
+		panic(err)
+	}
+	if err := engine.Start(scope, splitroute.StartOptions{}); err != nil {
+		panic(err)
+	}
+	port, err := engine.Attach(scope, splitroute.Port{Name: "office"})
+	if err != nil {
+		panic(err)
+	}
+	choice := splitroute.Choice{Mode: splitroute.ChoiceUse, Port: "office"}
+	if _, err := engine.SetEgress(splitroute.EgressOptions{Choice: choice}); err != nil {
+		panic(err)
+	}
+	// A real device reports this only after installation and readback.
+	port.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: port.Plan().Generation})
+	state := engine.Exits()
+	fmt.Println(state.Use, state.State, state.KillSwitch)
+	// Output:
+	// block true
+	// office up true
+}
+
+func ExampleParseDNSMode() {
+	mode, err := splitroute.ParseDNSMode("fake-ip")
+	fmt.Println(mode == splitroute.DNSFakeIP, err)
+	// Output: true <nil>
 }

@@ -63,7 +63,11 @@ func (p *fakePool) lookup(name string, now time.Time) *fakeEntry {
 	}
 	var a netip.Addr
 	switch {
-	case p.next.IsValid() && p.pool.Contains(p.next) && p.pool.Contains(p.next.Next()):
+	case p.next.IsValid() && p.pool.Contains(p.next.Next()):
+		if p.mark.IsValid() && !p.next.Less(p.mark) {
+			p.reserve()
+			return nil
+		}
 		// The last address of the range is its broadcast address.
 		a, p.next = p.next, p.next.Next()
 	default:
@@ -112,9 +116,9 @@ func (p *fakePool) size() int { return len(p.byAddr) }
 // never passes a saved mark while the saves succeed.
 const fakeReserve = 1024
 
-// ahead is the address n past a, stopping at the pool's last usable one.
+// ahead is the address n past a, stopping at the pool's broadcast address.
 func (p *fakePool) ahead(a netip.Addr, n int) netip.Addr {
-	for i := 0; i < n && p.pool.Contains(a.Next()) && p.pool.Contains(a.Next().Next()); i++ {
+	for i := 0; i < n && p.pool.Contains(a.Next()); i++ {
 		a = a.Next()
 	}
 	return a

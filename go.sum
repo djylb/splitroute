@@ -1,5 +1,5 @@
-github.com/djylb/dnsx v0.0.0-20261128100443-2ff0e4140649 h1:ljOMRVkK+bRA6dUchfKNiKX78helZCdDEat8ooAToHs=
-github.com/djylb/dnsx v0.0.0-20261128100443-2ff0e4140649/go.mod h1:7/x7FnAsX+ou4ZFdC5Gmo7zVtKno08FACBnQtu7G/FU=
+github.com/djylb/dnsx v0.0.0-20261128105138-831776bd3ffe h1:lh3Yap3jH4foM8zWo1Nsh8zLHINbZiqSjcmXv5ZZonc=
+github.com/djylb/dnsx v0.0.0-20261128105138-831776bd3ffe/go.mod h1:lx8otibjg+z/dabrsCWruFQzMlqJY5X7HIGSvAw/MX8=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec h1:EW1+Vjha/LYcVilFZG01JQVm9LABVT16MpF4ZZiZDo0=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec/go.mod h1:C8lnT8mo42SNmVB1YL4hLW7PBJQ0Bbjn2YZ8a3TAY3c=
 github.com/djylb/lifecycle v0.0.0-20261127164659-5bbfbb7a7498 h1:wo+xLYJD1zrZO2UHaQ2EaYA35sf9q90PBZ16F/50gC0=

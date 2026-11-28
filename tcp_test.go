@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
@@ -39,14 +40,14 @@ func TestTCPDNSRedirectBothFamilies(t *testing.T) {
 			}
 			injected := make(chan []byte, 2)
 			port, err := m.Attach(sc, Port{Name: "egress",
-				OnReadback: func(Family) RouteReceipt { return RouteReceipt{Generation: m.gen} },
-				OnInject:   func(b []byte) { injected <- b },
+				OnInject: func(b []byte) { injected <- b },
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			from, to := netip.MustParseAddrPort(test.from), netip.MustParseAddrPort(test.to)
 			family := family(from.Addr().Is6())
+			port.Ack(family, RouteReceipt{Generation: port.Plan().Generation})
 			var syn []byte
 			if family == IPv4 {
 				syn = tcp(from, to)
@@ -62,7 +63,7 @@ func TestTCPDNSRedirectBothFamilies(t *testing.T) {
 			var translated []byte
 			select {
 			case translated = <-injected:
-			default:
+			case <-time.After(5 * time.Second):
 				t.Fatal("SYN did not reach the local listener path")
 			}
 			f, ok := pkt.ParseRouted(translated)
@@ -86,5 +87,20 @@ func TestTCPDNSRedirectBothFamilies(t *testing.T) {
 				t.Fatal("closed attachment answered TCP DNS")
 			}
 		})
+	}
+}
+
+func TestTCPPeerPortsReuseAndExhaustion(t *testing.T) {
+	now := time.Unix(1000, 0)
+	state := tcpState{next: [2]uint32{65535}, reverse: make(map[netip.AddrPort]*tcpFlow)}
+	last := state.takePort(IPv4)
+	if last != 65535 || state.takePort(IPv4) != 0 || state.takePort(IPv6) != 1024 {
+		t.Fatal("TCP peer port bounds or family isolation")
+	}
+	key := netip.AddrPortFrom(addr("198.18.0.1"), last)
+	state.reverse[key] = &tcpFlow{used: now}
+	state.expire(now.Add(connIdle))
+	if got := state.takePort(IPv4); got != last {
+		t.Fatalf("recycled port = %d", got)
 	}
 }

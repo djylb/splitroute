@@ -15,10 +15,9 @@ type Action uint8
 
 // Actions.
 const (
-	// Direct leaves the traffic on the host's routes (not intercepted).
+	// Direct leaves traffic on the system's routes.
 	Direct Action = iota
-	// Tunnel sends it through the channel (its provider still checks the
-	// target table).
+	// Tunnel sends matching traffic to the selected device.
 	Tunnel
 	// Reject drops it (a name: NXDOMAIN).
 	Reject
@@ -65,12 +64,11 @@ type Rule struct {
 	prefix netip.Prefix // IP-CIDR
 }
 
-// ParseRule parses one rule; an unknown kind is an error (客户端 §16.5:
-// unsupported rule types refuse to start).
+// ParseRule parses one rule and reports unsupported kinds as invalid.
 func ParseRule(s string) (Rule, error) {
 	r, err := parseRule(s)
 	if err != nil {
-		return Rule{}, &FieldError{Field: "rule", Err: err}
+		return Rule{}, &FieldError{Field: "Rule", Err: err}
 	}
 	return r, nil
 }
@@ -132,31 +130,27 @@ func (r Rule) geo() string {
 	return ""
 }
 
-// DefaultGeoIPRoutes is the default of intercept.geoip_routes_max: the
-// routes GEOIP rules expand to at most.
+// DefaultGeoIPRoutes is the default limit on routes expanded from GEOIP rules.
 const DefaultGeoIPRoutes = 20000
 
 // Rules is a compiled rule list. Name rules decide DNS questions, first
-// hit from the top (geomatch, the matcher of policy.scope; GEOSITE from
-// the geodata); IP rules become routes: an IP-CIDR range, or the ranges
+// hit from the top, with GEOSITE entries expanded from geodata; IP rules become routes: an IP-CIDR range, or the ranges
 // a GEOIP rule expands to from the geodata, goes into the device (tunnel,
 // reject) or stays on the host's routes (direct), unless an earlier IP
 // rule's range already covers it (first hit = the kernel's longest
 // prefix with shadowed ranges left out). The GEOIP ranges count against a
 // cap; those past it are left out (GeoIPDropped). MATCH is the action of
 // names no rule hits. Rules whose geodata is missing are skipped and
-// listed in Skipped.
+// reported by Status.
 type Rules struct {
-	names        []nameRule
-	ip           map[netip.Prefix]Action
-	bits4, bits6 []int
-	Tunnel       []netip.Prefix
-	Direct       []netip.Prefix
-	Reject       []netip.Prefix
-	Skipped      []string
-	// GeoIPRoutes are the GEOIP ranges in effect, GeoIPDropped those
-	// past the cap.
-	GeoIPRoutes, GeoIPDropped int
+	names                     []nameRule
+	ip                        map[netip.Prefix]Action
+	bits4, bits6              []int
+	tunnel                    []netip.Prefix
+	direct                    []netip.Prefix
+	reject                    []netip.Prefix
+	skipped                   []string
+	geoIPRoutes, geoIPDropped int
 	named                     bool
 	geoIP, geoSite            bool // GEOIP (but PRIVATE) or GEOSITE rules are present
 }
@@ -206,34 +200,30 @@ func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
 		}
 		switch a {
 		case Tunnel:
-			rs.Tunnel = append(rs.Tunnel, p)
+			rs.tunnel = append(rs.tunnel, p)
 		case Direct:
-			rs.Direct = append(rs.Direct, p)
+			rs.direct = append(rs.direct, p)
 		case Reject:
-			rs.Reject = append(rs.Reject, p)
+			rs.reject = append(rs.reject, p)
 		}
 		return true
 	}
-	matched := false
+	parsed, invalid := parseRules(rules, false)
+	if len(invalid) != 0 {
+		return nil, invalid
+	}
 	missingNames := make(map[string]bool)
-	for i, s := range rules {
-		r, err := parseRule(s)
-		if err != nil {
-			return nil, &FieldError{Field: fmt.Sprintf("rules[%d]", i), Err: err}
-		}
-		if matched {
-			return nil, &FieldError{Field: fmt.Sprintf("rules[%d]", i), Err: errors.New("MATCH must be the last rule")}
-		}
+	for i, r := range parsed {
+		s := rules[i]
 		switch {
 		case r.Kind == kMatch:
-			matched = true
 			rs.names = append(rs.names, nameRule{action: r.Action})
 		case r.Kind == kCIDR:
 			addIP(r.prefix, r.Action)
 		case r.Kind == kGeoIP && r.Value == "private" && fallback && c.PrivatePrefixes != nil:
 			for _, p := range c.PrivatePrefixes {
 				if !p.IsValid() || p.Addr().Is4In6() {
-					return nil, &FieldError{Field: "private prefixes", Err: errors.New("invalid IP prefix")}
+					return nil, &FieldError{Field: "PrivatePrefixes", Err: errors.New("invalid IP prefix")}
 				}
 				addIP(p.Masked(), r.Action)
 			}
@@ -241,19 +231,19 @@ func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
 			rs.geoIP = rs.geoIP || r.Value != "private"
 			g, err := geo.LoadIP("", r.Value)
 			if err != nil && skipped != nil && !skipped[s] {
-				return nil, &FieldError{Field: fmt.Sprintf("rules[%d]", i), Err: err}
+				return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
 			}
 			if err != nil || g.Inverse {
-				rs.Skipped = append(rs.Skipped, s) // no geodata, or an inverse entry (not a set of routes)
+				rs.skipped = append(rs.skipped, s) // no geodata, or an inverse entry (not a set of routes)
 				continue
 			}
 			for _, p := range g.Prefixes {
-				if geoMax > 0 && rs.GeoIPRoutes >= geoMax {
-					rs.GeoIPDropped++
+				if geoMax > 0 && rs.geoIPRoutes >= geoMax {
+					rs.geoIPDropped++
 					continue
 				}
 				if addIP(p.Masked(), r.Action) {
-					rs.GeoIPRoutes++
+					rs.geoIPRoutes++
 				}
 			}
 		default:
@@ -267,10 +257,10 @@ func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
 			matcher, err := (geomatch.Compiler{GeoData: geo}).Compile([]string{text})
 			if err != nil {
 				if !errors.Is(err, geomatch.ErrGeoData) || skipped != nil && !skipped[s] {
-					return nil, &FieldError{Field: fmt.Sprintf("rules[%d]", i), Err: err}
+					return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
 				}
 				missingNames[text] = true
-				rs.Skipped = append(rs.Skipped, s)
+				rs.skipped = append(rs.skipped, s)
 				continue
 			}
 			rs.named = true
@@ -282,8 +272,47 @@ func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
 	return rs, nil
 }
 
-// NeedsGeo reports whether the rules read the geoip and geosite files.
-func (rs *Rules) NeedsGeo() (ip, site bool) { return rs.geoIP, rs.geoSite }
+func parseRules(texts []string, dnsOff bool) ([]Rule, Errors) {
+	parsed := make([]Rule, 0, len(texts))
+	var invalid Errors
+	for i, text := range texts {
+		r, err := parseRule(text)
+		if err == nil {
+			switch {
+			case r.Kind == kMatch && i != len(texts)-1:
+				err = errors.New("MATCH must be the last rule")
+			case dnsOff && r.named():
+				err = errors.New("name rules require real or fake-ip DNS")
+			}
+		}
+		if err != nil {
+			invalid = append(invalid, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err})
+		}
+		parsed = append(parsed, r)
+	}
+	return parsed, invalid
+}
+
+// Prefixes returns a copy of the compiled prefixes for action.
+func (rs *Rules) Prefixes(action Action) []netip.Prefix {
+	switch action {
+	case Tunnel:
+		return slices.Clone(rs.tunnel)
+	case Direct:
+		return slices.Clone(rs.direct)
+	case Reject:
+		return slices.Clone(rs.reject)
+	}
+	return nil
+}
+
+// Status reports the geodata used by the rules and returns a copy of diagnostics.
+func (rs *Rules) Status() RuleStatus {
+	return RuleStatus{
+		Skipped: slices.Clone(rs.skipped), GeoIPRoutes: rs.geoIPRoutes, GeoIPDropped: rs.geoIPDropped,
+		NeedsGeoIP: rs.geoIP, NeedsGeoSite: rs.geoSite,
+	}
+}
 
 // Named reports name rules in effect (they need dns).
 func (rs *Rules) Named() bool { return rs.named }

@@ -28,7 +28,6 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	entered, complete := make(chan struct{}), make(chan struct{})
 	injected := make(chan struct{}, 1)
 	a, err := m.Attach(sc, Port{
-		OnReadback: func(Family) RouteReceipt { return RouteReceipt{Generation: m.gen} },
 		OnResolve: func(ctx context.Context, _ string) ([]netip.Addr, time.Duration, error) {
 			close(entered)
 			select {
@@ -42,6 +41,7 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.Ack(IPv4, RouteReceipt{Generation: a.Plan().Generation})
 	if a.Outbound(query("late.example", dnsx.TypeA)) != Drop {
 		t.Fatal("query escaped")
 	}
@@ -95,6 +95,9 @@ func TestTransportReentryWithdrawsPlan(t *testing.T) {
 	if a.Outbound(b) != Drop || a.Plan().Active() {
 		t.Fatal("transport packet escaped")
 	}
+	if err := a.ReportLoop(); !errors.Is(err, ErrLoop) {
+		t.Fatal(err)
+	}
 	select {
 	case e := <-got:
 		if !errors.Is(e, ErrLoop) {
@@ -105,5 +108,53 @@ func TestTransportReentryWithdrawsPlan(t *testing.T) {
 	}
 	if e := m.Exits(); e.State != ExitLost || !e.KillSwitch {
 		t.Fatalf("egress %+v", e)
+	}
+}
+
+func TestOutboundReturnsWhileDeviceInjectIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	sc := lifecycle.New(ctx, lifecycle.CancelOnError())
+	defer func() { sc.Close(nil); <-sc.Finished() }()
+	m, err := New(Config{Policy: Settings{Exit: "device"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(sc, StartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	defer close(release)
+	a, err := m.Attach(sc, Port{Name: "device", OnInject: func([]byte) {
+		entered <- struct{}{}
+		<-release
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan Verdict, 1)
+	if err := sc.Go("test.outbound", func(context.Context) error {
+		out <- a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44")))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case verdict := <-out:
+		if verdict != Drop {
+			t.Fatal("unverified IPv6 route passed")
+		}
+	case <-ctx.Done():
+		t.Fatal("Outbound waited for the device")
+	}
+	// Receipt publication can make progress during injected device I/O.
+	a.Ack(IPv6, RouteReceipt{Generation: a.Plan().Generation})
+	if a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44"))) != Pass {
+		t.Fatal("fresh receipt was not observed")
 	}
 }

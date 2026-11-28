@@ -52,13 +52,13 @@ func TestRules(t *testing.T) {
 			t.Errorf("%s: %v %v, want %v", name, a, ok, want)
 		}
 	}
-	if !slices.Equal(rs.Tunnel, []netip.Prefix{pfx("10.0.0.0/8")}) || !slices.Contains(rs.Direct, pfx("10.1.0.0/16")) ||
-		!slices.Equal(rs.Reject, []netip.Prefix{pfx("fd00::/8")}) || !slices.Contains(rs.Direct, pfx("192.168.0.0/16")) ||
-		slices.Contains(rs.Direct, pfx("10.0.0.0/8")) {
-		t.Fatalf("ranges: tunnel %v direct %v reject %v", rs.Tunnel, rs.Direct, rs.Reject)
+	if !slices.Equal(rs.Prefixes(Tunnel), []netip.Prefix{pfx("10.0.0.0/8")}) || !slices.Contains(rs.Prefixes(Direct), pfx("10.1.0.0/16")) ||
+		!slices.Equal(rs.Prefixes(Reject), []netip.Prefix{pfx("fd00::/8")}) || !slices.Contains(rs.Prefixes(Direct), pfx("192.168.0.0/16")) ||
+		slices.Contains(rs.Prefixes(Direct), pfx("10.0.0.0/8")) {
+		t.Fatalf("ranges: tunnel %v direct %v reject %v", rs.Prefixes(Tunnel), rs.Prefixes(Direct), rs.Prefixes(Reject))
 	}
-	if !slices.Equal(rs.Skipped, []string{"GEOSITE,cn,direct", "GEOIP,CN,direct"}) {
-		t.Fatalf("skipped %v", rs.Skipped)
+	if !slices.Equal(rs.Status().Skipped, []string{"GEOSITE,cn,direct", "GEOIP,CN,direct"}) {
+		t.Fatalf("skipped %v", rs.Status().Skipped)
 	}
 	none, _ := Compile(RulesConfig{Rules: []string{"DOMAIN-SUFFIX,corp.lan,tunnel"}})
 	if _, ok := none.Name("example.com"); ok {
@@ -112,7 +112,7 @@ func TestFakePoolLifetime(t *testing.T) {
 }
 
 // dnsQuery is a DNS query for name of type typ.
-func dnsQuery(name string, typ uint16) []byte {
+func dnsQuery(name string, typ dnsx.Type) []byte {
 	b, err := dnsx.NewQuery(dnsx.Question{Name: name, Type: typ, ID: 7})
 	if err != nil {
 		panic(err)
@@ -138,7 +138,7 @@ func dnsAnswers(b []byte) (rc dnsx.RCode, out []netip.Addr, ok bool) {
 		if off+12 > len(b) {
 			return rc, out, false
 		}
-		typ, n := binary.BigEndian.Uint16(b[off+2:]), int(binary.BigEndian.Uint16(b[off+10:]))
+		typ, n := dnsx.Type(binary.BigEndian.Uint16(b[off+2:])), int(binary.BigEndian.Uint16(b[off+10:]))
 		rd := b[off+12 : off+12+n]
 		switch {
 		case typ == dnsx.TypeA && n == 4:
@@ -153,7 +153,7 @@ func dnsAnswers(b []byte) (rc dnsx.RCode, out []netip.Addr, ok bool) {
 
 // query is the IP packet of a DNS question from 10.8.0.2:5353 to the DNS
 // address.
-func query(name string, typ uint16) []byte {
+func query(name string, typ dnsx.Type) []byte {
 	return pkt.UDPPacket(netip.MustParseAddrPort("10.8.0.2:5353"), netip.MustParseAddrPort("198.18.0.1:53"), dnsQuery(name, typ))
 }
 
@@ -197,14 +197,7 @@ func newHarness(t *testing.T, s Settings) *harness {
 	if err := m.Start(sc, StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	var verified atomic.Uint64
-	h.a, err = m.Attach(sc, Port{ID: 1, Name: "office",
-		OnReadback: func(f Family) RouteReceipt {
-			if f == IPv6 && h.unverified6.Load() {
-				return RouteReceipt{Err: errors.New("readback failed")}
-			}
-			return RouteReceipt{Generation: verified.Load()}
-		}, OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
+	h.a, err = m.Attach(sc, Port{ID: 1, Name: "office", OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +205,16 @@ func newHarness(t *testing.T, s Settings) *harness {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h.a.Watch(ctx, func() { plan := h.a.Plan(); verified.Store(plan.Version); h.routes <- plan })
+		h.a.Watch(ctx, func() {
+			plan := h.a.Plan()
+			h.a.Ack(IPv4, RouteReceipt{Generation: plan.Generation})
+			v6 := RouteReceipt{Generation: plan.Generation}
+			if h.unverified6.Load() {
+				v6 = RouteReceipt{Err: errors.New("readback failed")}
+			}
+			h.a.Ack(IPv6, v6)
+			h.routes <- plan
+		})
 	}()
 	<-h.routes
 	t.Cleanup(func() { cancel(); <-done; h.a.Close(); sc.Close(nil); <-sc.Finished() })
@@ -220,7 +222,7 @@ func newHarness(t *testing.T, s Settings) *harness {
 }
 
 // ask sends a question and returns the parsed answer.
-func (h *harness) ask(t *testing.T, name string, typ uint16) (dnsx.RCode, []netip.Addr) {
+func (h *harness) ask(t *testing.T, name string, typ dnsx.Type) (dnsx.RCode, []netip.Addr) {
 	t.Helper()
 	if v := h.a.Outbound(query(name, typ)); v != Drop {
 		t.Fatal("DNS question passed to the channel")
@@ -407,6 +409,7 @@ func TestTunnelNameRequiresAppliedFamily(t *testing.T) {
 		t.Fatalf("working IPv4 route answered %v, %v", addrs, code)
 	}
 	h.unverified6.Store(false)
+	h.a.Ack(IPv6, RouteReceipt{Generation: h.a.Plan().Generation})
 	if code, addrs := h.ask(t, "direct.example", dnsx.TypeAAAA); code != dnsx.RCodeOK || !slices.Equal(addrs, []netip.Addr{addr("2001:db8::1")}) {
 		t.Fatalf("verified IPv6 route answered %v, %v", addrs, code)
 	}
@@ -521,3 +524,95 @@ type memoryCursor struct{ mark netip.Addr }
 
 func (s *memoryCursor) LoadCursor(netip.Prefix) (netip.Addr, error)   { return s.mark, nil }
 func (s *memoryCursor) SaveCursor(_ netip.Prefix, a netip.Addr) error { s.mark = a; return nil }
+
+func TestPolicyDiagnosticsAndLifecycleErrors(t *testing.T) {
+	err := (Settings{DNS: 100, Include: []netip.Prefix{{}}, Pool: pfx("::/64"),
+		Rules: []string{"unknown", "ALSO-UNKNOWN"}}).Validate()
+	var invalid Errors
+	if !errors.As(err, &invalid) || !errors.Is(err, ErrInvalid) || len(invalid) != 5 {
+		t.Fatalf("validation errors = %v", err)
+	}
+	rule, err := ParseRule("IP-CIDR,192.0.2.1/24,reject")
+	if err != nil || rule.Action != Reject {
+		t.Fatalf("rule = %+v, %v", rule, err)
+	}
+	const geoRule = "GEOSITE,missing,tunnel"
+	settings := Settings{DNS: DNSReal, Rules: []string{"IP-CIDR,192.0.2.0/24,reject", geoRule}}
+	m, err := New(Config{Policy: settings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, ok := m.rules.IP(addr("192.0.2.42")); !ok || action != Reject {
+		t.Fatalf("IP rule = %v, %v", action, ok)
+	}
+	prefixes := m.rules.Prefixes(Reject)
+	prefixes[0] = netip.Prefix{}
+	if m.rules.Prefixes(Reject)[0] != pfx("192.0.2.0/24") {
+		t.Fatal("modified the compiled rules")
+	}
+	st := m.RuleStatus()
+	if !st.NeedsGeoSite || st.NeedsGeoIP || !slices.Equal(st.Skipped, []string{geoRule}) {
+		t.Fatalf("status = %+v", st)
+	}
+	st.Skipped[0] = "changed"
+	if err := m.RefreshGeo(); err != nil || !slices.Equal(m.RuleStatus().Skipped, []string{geoRule}) {
+		t.Fatalf("refresh: %v, %+v", err, m.RuleStatus())
+	}
+	if settings.Prefix() != DefaultPool || settings.DNSAddr() != DefaultPool.Addr().Next() || FakeTTL != 10*time.Second || DefaultGeoIPRoutes != 20000 {
+		t.Fatal("policy defaults")
+	}
+	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
+	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
+	if err := m.Start(sc, StartOptions{Choice: Choice{Mode: ChoiceOff, Port: "office"}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid choice: %v", err)
+	}
+	if err := m.Start(sc, StartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(sc, StartOptions{}); !errors.Is(err, ErrStarted) {
+		t.Fatalf("second start: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetPolicy(settings); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed engine: %v", err)
+	}
+}
+
+type failingCursor struct {
+	memoryCursor
+	loadErr error
+	loads   int
+}
+
+func (s *failingCursor) LoadCursor(pool netip.Prefix) (netip.Addr, error) {
+	s.loads++
+	if s.loadErr != nil {
+		return netip.Addr{}, s.loadErr
+	}
+	return s.memoryCursor.LoadCursor(pool)
+}
+
+func TestPolicyOnlyLoadsCursorForNewPool(t *testing.T) {
+	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
+	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
+	settings := Settings{DNS: DNSFakeIP}
+	m, err := New(Config{Policy: settings})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &failingCursor{}
+	if err := m.Start(sc, StartOptions{Cursor: store}); err != nil {
+		t.Fatal(err)
+	}
+	settings.Global = true
+	if err := m.SetPolicy(settings); err != nil || store.loads != 1 {
+		t.Fatalf("unchanged cursor: %v, %d loads", err, store.loads)
+	}
+	store.loadErr = errors.New("storage offline")
+	settings.Pool = pfx("198.19.0.0/24")
+	if err := m.SetPolicy(settings); !errors.Is(err, store.loadErr) || m.Settings().Prefix() != DefaultPool {
+		t.Fatalf("failed pool activation: %v, policy %+v", err, m.Settings())
+	}
+}

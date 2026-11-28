@@ -1,6 +1,7 @@
 package splitroute
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -18,7 +19,8 @@ type tcpState struct {
 	forward map[pkt.Flow]*tcpFlow
 	reverse map[netip.AddrPort]*tcpFlow
 	port    uint16
-	next    uint16
+	free    [2][]uint16
+	next    [2]uint32
 }
 
 type tcpFlow struct {
@@ -32,6 +34,9 @@ type tcpFlow struct {
 func (m *Engine) tcpSource(f Family) netip.Addr {
 	if f == IPv4 {
 		return m.set.DNSAddr()
+	}
+	if source := m.set.TCPSource6; source.IsValid() {
+		return source
 	}
 	return netip.AddrFrom16([16]byte{0xfd, 0x73, 0x72, 0x64, 0x6e, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
 }
@@ -53,7 +58,7 @@ func (m *Engine) startTCP(sc *lifecycle.Scope) error {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return server.Close()
+		return errors.Join(ErrClosed, server.Close())
 	}
 	m.tcpServer = server
 	m.tcp = tcpState{port: addr.Port(), forward: make(map[pkt.Flow]*tcpFlow), reverse: make(map[netip.AddrPort]*tcpFlow)}
@@ -111,7 +116,7 @@ func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
 
 func (a *Attachment) tcpRedirectLocked(b []byte, f pkt.Flow, now time.Time) bool {
 	m := a.m
-	if m.tcp.port == 0 || !a.routedLocked(f.Dst.Addr().Is6()) {
+	if m.tcp.port == 0 || !a.routedLocked(family(f.Dst.Addr().Is6()), now) {
 		return false
 	}
 	r, ok := pkt.ParseRouted(b)
@@ -123,22 +128,12 @@ func (a *Attachment) tcpRedirectLocked(b []byte, f pkt.Flow, now time.Time) bool
 		if !r.TCPStart {
 			return false
 		}
-		var peer netip.AddrPort
-		source := m.tcpSource(family(f.Src.Addr().Is6()))
-		for range 65535 - 1023 {
-			if m.tcp.next < 1024 {
-				m.tcp.next = 1024
-			}
-			candidate := netip.AddrPortFrom(source, m.tcp.next)
-			m.tcp.next++
-			if m.tcp.reverse[candidate] == nil {
-				peer = candidate
-				break
-			}
-		}
-		if !peer.IsValid() {
+		srcFamily := family(f.Src.Addr().Is6())
+		port := m.tcp.takePort(srcFamily)
+		if port == 0 {
 			return false
 		}
+		peer := netip.AddrPortFrom(m.tcpSource(srcFamily), port)
 		entry = &tcpFlow{original: f, peer: peer, owner: a, epoch: m.epoch}
 		m.tcp.forward[f], m.tcp.reverse[peer] = entry, entry
 	}
@@ -161,12 +156,30 @@ func (a *Attachment) tcpReplyLocked(b []byte, f pkt.Flow) bool {
 	return pkt.RewriteTCP(b, r, entry.original.Dst, entry.original.Src)
 }
 
+// takePort reuses expired ports before issuing fresh ports for a family.
+func (t *tcpState) takePort(f Family) uint16 {
+	idx := familyIndex(f)
+	if free := t.free[idx]; len(free) != 0 {
+		port := free[len(free)-1]
+		t.free[idx] = free[:len(free)-1]
+		return port
+	}
+	n := max(t.next[idx], 1024)
+	if n > 65535 {
+		return 0
+	}
+	t.next[idx] = n + 1
+	return uint16(n)
+}
+
 func (t *tcpState) expire(now time.Time) {
 	for key, entry := range t.reverse {
 		if now.Sub(entry.used) < connIdle {
 			continue
 		}
 		delete(t.reverse, key)
+		idx := familyIndex(family(key.Addr().Is6()))
+		t.free[idx] = append(t.free[idx], key.Port())
 		if t.forward[entry.original] == entry {
 			delete(t.forward, entry.original)
 		}

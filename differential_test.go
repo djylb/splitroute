@@ -36,8 +36,8 @@ func TestPolicyDifferential(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ip, site := rs.NeedsGeo()
-		fmt.Fprintf(&out, "%v %v %v %v %t %t %t", rs.Direct, rs.Tunnel, rs.Reject, rs.Skipped, rs.Named(), ip, site)
+		status := rs.Status()
+		fmt.Fprintf(&out, "%v %v %v %v %t %t %t", rs.Prefixes(Direct), rs.Prefixes(Tunnel), rs.Prefixes(Reject), rs.Status().Skipped, rs.Named(), status.NeedsGeoIP, status.NeedsGeoSite)
 		for _, n := range names {
 			a, ok := rs.Name(n)
 			fmt.Fprintf(&out, " %v/%t", a, ok)

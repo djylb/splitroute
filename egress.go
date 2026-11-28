@@ -1,6 +1,7 @@
 package splitroute
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -20,15 +21,51 @@ var (
 
 // Choice overrides the configured egress. Its zero value follows policy.
 type Choice struct {
-	Use string
-	Off bool
+	Port string
+	Mode ChoiceMode
 }
 
+// ChoiceMode selects how a Choice uses the configured egress.
+type ChoiceMode uint8
+
 const (
-	ExitOff       = "off"
-	ExitUp        = "up"
-	ExitLost      = "lost"
-	ExitUnguarded = "unguarded"
+	ChoicePolicy ChoiceMode = iota
+	ChoiceOff
+	ChoiceUse
+)
+
+func (c Choice) validate() error {
+	switch c.Mode {
+	case ChoicePolicy, ChoiceOff:
+		if c.Port == "" {
+			return nil
+		}
+	case ChoiceUse:
+		if c.Port != "" {
+			return nil
+		}
+	default:
+		return &FieldError{Field: "Choice.Mode", Err: errors.New("unknown selection mode")}
+	}
+	return &FieldError{Field: "Choice.Port", Err: errors.New("a port is required only in ChoiceUse mode")}
+}
+
+// ExitState describes the effective state of the selected egress.
+type ExitState string
+
+const (
+	ExitOff       ExitState = "off"
+	ExitUp        ExitState = "up"
+	ExitLost      ExitState = "lost"
+	ExitUnguarded ExitState = "unguarded"
+)
+
+// ExitSource identifies where the egress selection came from.
+type ExitSource string
+
+const (
+	ExitPolicy ExitSource = "config"
+	ExitChoice ExitSource = "choice"
 )
 
 // ExitEnd describes one attached port.
@@ -40,9 +77,12 @@ type ExitEnd struct {
 
 // Exits reports the selected egress and its effective protection.
 type Exits struct {
-	Items                   []ExitEnd
-	Use, From, State, Guard string
-	KillSwitch              bool
+	Guard      error
+	Items      []ExitEnd
+	Use        string
+	From       ExitSource
+	State      ExitState
+	KillSwitch bool
 }
 
 // EgressOptions configure an egress selection.
@@ -54,23 +94,22 @@ type EgressOptions struct {
 // SetEgress changes the selected egress and reconciles its guard.
 func (m *Engine) SetEgress(opts EgressOptions) (Exits, error) {
 	c := opts.Choice
+	if err := c.validate(); err != nil {
+		return Exits{}, err
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return Exits{}, fmt.Errorf("splitroute: engine closed")
+		return Exits{}, ErrClosed
 	}
-	if c.Off && c.Use != "" {
-		m.mu.Unlock()
-		return Exits{}, &FieldError{Field: "choice", Err: errors.New("cannot disable and select a port")}
-	}
-	if c.Use != "" {
+	if c.Mode == ChoiceUse {
 		if m.guardF == nil {
 			m.mu.Unlock()
 			return Exits{}, ErrNoGuard
 		}
-		if !slices.ContainsFunc(m.ends, func(a *Attachment) bool { return a.end.Name == c.Use && a.ctx.Err() == nil }) {
+		if !slices.ContainsFunc(m.ends, func(a *Attachment) bool { return a.end.Name == c.Port && a.ctx.Err() == nil }) {
 			m.mu.Unlock()
-			return Exits{}, fmt.Errorf("%w: %q", ErrNoPort, c.Use)
+			return Exits{}, fmt.Errorf("%w: %q", ErrNoPort, c.Port)
 		}
 	}
 	if opts.ValidateOnly {
@@ -99,22 +138,23 @@ func (m *Engine) exitsLocked() Exits {
 	via := m.viaLocked()
 	out := Exits{Items: []ExitEnd{}, Use: via, State: ExitOff, KillSwitch: !m.set.NoKillSwitch, Guard: m.gErr}
 	up := false
+	now := m.clock.Now()
 	for _, a := range m.ends {
 		end := ExitEnd{Name: a.end.Name, ID: a.end.ID, InUse: via != "" && a == m.cur}
 		if end.InUse {
-			end.IPv4, end.IPv6 = a.routedLocked(false), a.routedLocked(true)
+			end.IPv4, end.IPv6 = a.routedLocked(IPv4, now), a.routedLocked(IPv6, now)
 			up = end.IPv4 || end.IPv6
-		} else if a.end.OnReady != nil {
-			end.IPv4, end.IPv6 = a.end.OnReady(IPv4), a.end.OnReady(IPv6)
+		} else {
+			end.IPv4, end.IPv6 = a.readyLocked(IPv4, now), a.readyLocked(IPv6, now)
 		}
 		out.Items = append(out.Items, end)
 	}
 	if via == "" {
 		return out
 	}
-	out.From = "config"
-	if m.choice.Use != "" {
-		out.From = "choice"
+	out.From = ExitPolicy
+	if m.choice.Mode == ChoiceUse {
+		out.From = ExitChoice
 	}
 	out.State = ExitLost
 	switch {
@@ -122,7 +162,7 @@ func (m *Engine) exitsLocked() Exits {
 		out.State = ExitUnguarded
 	case m.gBlock != !m.set.NoKillSwitch:
 		out.State, out.KillSwitch = ExitUnguarded, m.gBlock
-	case m.gErr != "":
+	case m.gErr != nil:
 		out.State = ExitUnguarded
 	case up:
 		out.State = ExitUp
@@ -141,8 +181,7 @@ type RuleStatus struct {
 func (m *Engine) RuleStatus() RuleStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rs := m.rules
-	return RuleStatus{Skipped: slices.Clone(rs.Skipped), GeoIPRoutes: rs.GeoIPRoutes, GeoIPDropped: rs.GeoIPDropped, NeedsGeoIP: rs.geoIP, NeedsGeoSite: rs.geoSite}
+	return m.rules.Status()
 }
 
 // SetTransportPeers changes the physical-path exceptions and publishes a
@@ -153,13 +192,16 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 	for i, p := range peers {
 		a := p.Addr().Unmap()
 		if !a.IsValid() || a.IsUnspecified() || a.Zone() != "" || p.Port() == 0 {
-			return &FieldError{Field: "transport peers", Err: errors.New("invalid transport endpoint")}
+			return &FieldError{Field: fmt.Sprintf("TransportPeers[%d]", i), Err: errors.New("invalid transport endpoint")}
 		}
 		peers[i] = netip.AddrPortFrom(a, p.Port())
 	}
 	slices.SortFunc(peers, netip.AddrPort.Compare)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return ErrClosed
+	}
 	peers = slices.Compact(peers)
 	if !slices.Equal(peers, m.peers) {
 		m.peers = peers
@@ -169,8 +211,8 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 			m.peerIPs[ip] = struct{}{}
 			delete(m.hosts, ip)
 		}
-		m.hook.Store(len(peers) > 0 || m.viaLocked() != "" || m.set.DNS != DNSOff || len(m.rules.Reject) > 0)
-		m.changedLocked()
+		m.hook.Store(len(peers) > 0 || m.viaLocked() != "" || m.set.DNS != DNSOff || len(m.rules.reject) > 0)
+		m.changeBaseLocked()
 	}
 	return nil
 }
@@ -182,9 +224,14 @@ func (a *Attachment) ReportLoop() error {
 		return ErrLoop
 	}
 	a.unregister()
-	a.sc.Close(ErrLoop)
-	if a.end.OnLoop != nil {
-		a.end.OnLoop(ErrLoop)
+	if a.sc.Go("splitroute.loop", func(context.Context) error {
+		a.sc.Close(ErrLoop)
+		if a.end.OnLoop != nil {
+			a.end.OnLoop(ErrLoop)
+		}
+		return nil
+	}) != nil {
+		a.sc.Close(ErrLoop)
 	}
 	return ErrLoop
 }
@@ -194,12 +241,4 @@ func family(ipv6 bool) Family {
 		return IPv6
 	}
 	return IPv4
-}
-
-func (a *Attachment) receipt(f Family) bool {
-	if a.end.OnReadback == nil {
-		return false
-	}
-	r := a.end.OnReadback(f)
-	return r.Err == nil && r.Generation == a.m.gen
 }

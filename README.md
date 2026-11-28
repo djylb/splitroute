@@ -8,15 +8,20 @@ DNS replies for tunneled destinations wait for route readback.
 - `Compile` parses domain, CIDR, geodata and catch-all rules.
 - `New`, `Start` and `SetPolicy` manage a policy over its lifetime.
 - `Attach` connects a port with packet injection, remote resolution and
-  live route readback. Apply the current `Plan` on every `Watch` callback.
-  Return its exact generation from `OnReadback` only after verifying the
-  installed routes and address family.
+  live route receipts. Apply the current `Plan` on each `Watch` callback.
+  Use `Ack` to report its generation per family after device readback.
+  Report a zero generation when withdrawing verification. An unselected
+  port receives an empty plan with generation zero and removes its routes.
+  Existing readback continues to cover unchanged routes as new plans arrive.
 - `Config.OnListenTCP` opens an unmarked wildcard TCP listener. It must
   share the device's network namespace so its synthetic-peer route
   returns replies through the packet hook. The kernel manages TCP and the
-  listener applies the same DNS policy as UDP.
-- `SetEgress` selects a named device. The host supplies DNS capture and
-  kill-switch operations through `OnGuard`.
+  listener applies the same DNS policy as UDP. Reserve the IPv6 peer address
+  for this use or set `Settings.TCPSource6` to a dedicated address.
+- `SetEgress` selects a named device with `ChoiceUse`, disables egress with
+  `ChoiceOff`, or returns to policy with `ChoicePolicy`. Supply DNS capture
+  and kill-switch operations through `OnGuard`. Use `OnClaim` to acquire
+  exclusive ownership and recover stale rules from the same instance.
 - `SetTransportPeers` publishes physical-path exceptions with the route
   plan. Reconcile these exceptions with the guard before acknowledging a
   plan. Bind the transport and local DNS sockets to the physical path.

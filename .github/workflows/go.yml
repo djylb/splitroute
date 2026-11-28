@@ -16,6 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -25,6 +26,7 @@ jobs:
       - run: go test -race -count=1 -timeout=120s ./...
 
   native:
+    name: Privileged integration (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +43,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           go test -race -c -o "$RUNNER_TEMP/splitroute.test" .
-          sudo env SPLITROUTE_PRIVILEGED_CI=1 "$RUNNER_TEMP/splitroute.test" -test.v -test.run '^(TestNativeTransportAdmission|TestTransportReentryWithdrawsPlan)$' -test.timeout=90s
+          sudo env SPLITROUTE_PRIVILEGED_CI=1 "$RUNNER_TEMP/splitroute.test" -test.v -test.run '^(TestNativeTransportAdmission|TestNativePhysicalTransportBinding|TestTransportReentryWithdrawsPlan)$' -test.timeout=90s
       - name: Run native tests as administrator
         if: runner.os == 'Windows'
         shell: pwsh
@@ -53,13 +55,19 @@ jobs:
           if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             throw 'This job requires an elevated runner.'
           }
-          go test -race -count=1 -v -run '^(TestNativeTransportAdmission|TestTransportReentryWithdrawsPlan)$' -timeout=90s .
+          go test -race -count=1 -v -run '^(TestNativeTransportAdmission|TestNativePhysicalTransportBinding|TestTransportReentryWithdrawsPlan)$' -timeout=90s .
 
   checks:
     strategy:
       fail-fast: false
       matrix:
-        goos: [linux, windows, darwin]
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: windows
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: '0'
@@ -77,6 +85,7 @@ jobs:
       - name: Vet and lint for the target
         env:
           GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
           go vet ./...
           staticcheck -checks all ./...

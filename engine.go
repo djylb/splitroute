@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"maps"
 	"net"
@@ -30,7 +31,7 @@ const (
 	// system resolver reports none.
 	realTTL = 60 * time.Second
 	// minTTL and maxTTL bound the ttl of answers carrying an upstream
-	// ttl (A35): short enough to follow changes, long enough to spare
+	// ttl: short enough to follow changes, long enough to spare
 	// the resolver.
 	minTTL = 5 * time.Second
 	maxTTL = 300 * time.Second
@@ -56,12 +57,19 @@ const (
 
 // Config configures the interception engine.
 type Config struct {
-	Clock           timeshim.Clock
-	Log             *slog.Logger
-	Geo             *geomatch.GeoData
-	OnLocal         ResolveFunc
-	OnQuery         dnsx.Handler
-	OnGuard         func(GuardOptions) (Guard, error)
+	Clock timeshim.Clock
+	Log   *slog.Logger
+	Geo   *geomatch.GeoData
+	// OnLocal resolves using the system path outside the attached device.
+	OnLocal ResolveFunc
+	// OnQuery answers application-owned DNS names before normal resolution.
+	OnQuery dnsx.Handler
+	// OnGuard installs an egress guard. The engine serializes calls and
+	// retries failures. On installation failure, OnGuard cleans up any partial state.
+	OnGuard func(GuardOptions) (Guard, error)
+	// OnClaim acquires exclusive ownership and removes stale routing and
+	// guard state for the same instance before returning a release function.
+	// On success release must be idempotent. On failure OnClaim owns cleanup.
 	OnClaim         func() (func(), error)
 	Policy          Settings
 	MaxInflight     int
@@ -105,20 +113,18 @@ type Engine struct {
 	fake atomic.Bool // fake-ip on: inbound packets are looked at
 	hook atomic.Bool // dns or reject ranges on: outbound packets are looked at
 
-	mu      sync.Mutex
-	set     Settings
-	rules   *Rules
-	pool    *fakePool                // fake-ip; nil otherwise
-	hosts   map[netip.Addr]time.Time // real mode: host routes of tunnel names, until
-	conns   map[connKey]*connVal     // fake-ip: flows to translated addresses
-	forward map[connKey]*connVal     // original flow → its pinned translation
-	cur     *Attachment              // the access end intercepted; nil: none
-	ends    []*Attachment            // the live access ends, in start order
-	// choice is the operator's exit choice (exit.use, exit.off); it
-	// overrides intercept.exit.
+	mu       sync.Mutex
+	set      Settings
+	rules    *Rules
+	pool     *fakePool                // fake-ip; nil otherwise
+	hosts    map[netip.Addr]hostRoute // real-mode host routes
+	conns    map[connKey]*connVal     // fake-ip: flows to translated addresses
+	forward  map[connKey]*connVal     // original flow → its pinned translation
+	cur      *Attachment              // the selected port
+	ends     []*Attachment            // live ports, in attachment order
 	choice   Choice
-	guard    Guard  // the open exit guard; nil: none
-	gErr     string // the last guard failure; "" none
+	guard    Guard
+	gErr     error
 	guardF   func(GuardOptions) (Guard, error)
 	claimF   func() (func(), error)
 	claimed  func() // releases the claim; nil: none held
@@ -129,11 +135,14 @@ type Engine struct {
 	done     chan struct{}
 	closeErr error
 
-	gen    uint64        // plan generation
-	chg    chan struct{} // closed and replaced on each plan change
-	gBlock bool          // the open guard has the kill switch
+	base       Plan
+	baseOwner  *Attachment
+	routeFloor [2]uint64
+	gen        uint64        // plan generation
+	chg        chan struct{} // closed and replaced on each plan change
+	gBlock     bool          // the open guard has the kill switch
 	// started: Start ran and the claim is held; host effects (the guard,
-	// the intercept routing of the access ends) exist only from then.
+	// routing through the attached devices) exist only from then.
 	started   bool
 	closed    bool
 	listenTCP func(context.Context) (net.Listener, error)
@@ -151,10 +160,33 @@ type connVal struct {
 	used       time.Time
 }
 
+type hostRoute struct {
+	until      time.Time
+	generation uint64
+}
+
+// ErrStarted reports a second successful start attempt.
+var ErrStarted = errors.New("splitroute: already started")
+
 // New validates the configuration and constructs the engine.
 func New(c Config) (*Engine, error) {
-	if c.MaxInflight < 0 || c.MaxHostRoutes < 0 {
-		return nil, &FieldError{Field: "limits", Err: errors.New("must be nonnegative")}
+	var invalid Errors
+	if c.MaxInflight < 0 {
+		invalid = append(invalid, &FieldError{Field: "MaxInflight", Err: errors.New("must be nonnegative")})
+	}
+	if c.MaxHostRoutes < 0 {
+		invalid = append(invalid, &FieldError{Field: "MaxHostRoutes", Err: errors.New("must be nonnegative")})
+	}
+	if err := c.Policy.Validate(); err != nil {
+		var policyErrors Errors
+		if errors.As(err, &policyErrors) {
+			for _, e := range policyErrors {
+				invalid = append(invalid, &FieldError{Field: "Policy." + e.Field, Err: e.Err})
+			}
+		}
+	}
+	if len(invalid) != 0 {
+		return nil, invalid
 	}
 	if c.MaxInflight == 0 {
 		c.MaxInflight = maxInflight
@@ -169,32 +201,46 @@ func New(c Config) (*Engine, error) {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
 	m := &Engine{listenTCP: c.OnListenTCP, clock: c.Clock, local: c.OnLocal, privatePrefixes: slices.Clone(c.PrivatePrefixes), log: c.Log, geo: c.Geo, sem: make(chan struct{}, c.MaxInflight), maxHosts: c.MaxHostRoutes, chg: make(chan struct{}), done: make(chan struct{}), guardF: c.OnGuard, claimF: c.OnClaim, names: c.OnQuery}
-	if err := m.SetPolicy(c.Policy); err != nil {
+	if err := m.applyLocked(c.Policy, nil); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-// Start takes the host claim (sweeping what an earlier run left) and
-// from then on keeps the exit guard as the settings and the exit choice
-// want; its retries run in sc. It runs after the instance lock is held
-// . A failed claim leaves the module without host effects: the
-// access ends route only their own targets and an exit in use reports
-// unguarded.
+// Start takes the host claim and enables routing and guard management in sc.
+// Acquire any instance lock before calling Start. Call Close after a failed
+// start to release the engine and close Done, or retry Start while it is open.
 func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 	if sc == nil {
-		return &FieldError{Field: "scope", Err: errors.New("required")}
+		return &FieldError{Field: "Scope", Err: errors.New("required")}
+	}
+	if err := opts.Choice.validate(); err != nil {
+		return err
 	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
+	m.setMu.Lock()
 	m.mu.Lock()
-	if m.started || m.closed {
+	switch {
+	case m.closed:
 		m.mu.Unlock()
-		return fmt.Errorf("splitroute: engine already started or closed")
+		m.setMu.Unlock()
+		return ErrClosed
+	case m.started:
+		m.mu.Unlock()
+		m.setMu.Unlock()
+		return ErrStarted
 	}
+	p := m.pool
+	m.mu.Unlock()
+	if err := m.prepareFake(opts.Cursor, p); err != nil {
+		m.setMu.Unlock()
+		return err
+	}
+	m.mu.Lock()
 	m.cursor, m.choice = opts.Cursor, opts.Choice
 	m.mu.Unlock()
-	m.resumeFake()
+	m.setMu.Unlock()
 	if m.listenTCP != nil {
 		if err := m.startTCP(sc); err != nil {
 			return err
@@ -207,7 +253,7 @@ func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 	}
 	m.mu.Lock()
 	if err != nil {
-		m.gErr = err.Error()
+		m.gErr = err
 		m.mu.Unlock()
 		return errors.Join(fmt.Errorf("splitroute: claim routes: %w", err), m.stopTCP())
 	}
@@ -216,7 +262,7 @@ func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 		if release != nil {
 			release()
 		}
-		return fmt.Errorf("splitroute: engine closed during claim")
+		return errors.Join(ErrClosed, m.stopTCP())
 	}
 	m.sc, m.started, m.claimed = sc, true, release
 	m.reselectLocked()
@@ -235,23 +281,33 @@ func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 	return nil
 }
 
-func (m *Engine) resumeFake() {
+// prepareFake reserves before publishing a new pool or starting the engine.
+func (m *Engine) prepareFake(store CursorStore, p *fakePool) error {
+	if store == nil || p == nil {
+		return nil
+	}
 	m.cursorMu.Lock()
 	defer m.cursorMu.Unlock()
-	m.mu.Lock()
-	store, p := m.cursor, m.pool
-	m.mu.Unlock()
-	if store == nil || p == nil {
-		return
-	}
 	mark, err := store.LoadCursor(p.pool)
 	if err != nil {
-		m.log.Warn("splitroute: read fake-IP cursor", "err", err)
+		return fmt.Errorf("splitroute: load fake-IP cursor: %w", err)
+	}
+	if mark.IsValid() && (!p.pool.Contains(mark) || mark.Less(p.dns.Next())) {
+		return fmt.Errorf("splitroute: invalid fake-IP cursor for %s", p.pool)
 	}
 	m.mu.Lock()
 	want := p.resume(mark)
 	m.mu.Unlock()
-	m.persistFake(store, p, want)
+	if !want.IsValid() {
+		return nil
+	}
+	if err := store.SaveCursor(p.pool, want); err != nil {
+		return fmt.Errorf("splitroute: reserve fake-IP cursor: %w", err)
+	}
+	m.mu.Lock()
+	p.saved(want)
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *Engine) saveFake(p *fakePool, mark netip.Addr) {
@@ -286,6 +342,9 @@ func (m *Engine) persistFake(store CursorStore, p *fakePool, mark netip.Addr) {
 }
 
 // Close detaches devices, removes the guard and releases the host claim.
+// An error can mean system routing or guard state remains. Run the same
+// instance's claim cleanup before enabling routing again. Repeated calls
+// return the same terminal cleanup result.
 func (m *Engine) Close() error {
 	m.mu.Lock()
 	if m.closed {
@@ -328,7 +387,7 @@ func (m *Engine) Close() error {
 	return m.closeErr
 }
 
-// Done closes after all engine resources have been released.
+// Done closes after the engine finishes its cleanup attempt.
 func (m *Engine) Done() <-chan struct{} { return m.done }
 
 // Err returns the terminal cleanup error after Done closes.
@@ -342,7 +401,9 @@ func (m *Engine) Err() error {
 }
 
 // SetPolicy applies new settings (a reload): the plan follows at once; the
-// fake-ip mappings stay unless the dns mode or pool changed.
+// fake-ip mappings stay unless the DNS mode or pool changes. A new fake-IP
+// pool with a CursorStore loads and reserves its cursor before publication;
+// updates that keep the pool do not access the store.
 func (m *Engine) SetPolicy(s Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
@@ -353,7 +414,6 @@ func (m *Engine) SetPolicy(s Settings) error {
 		return err
 	}
 	m.syncGuard()
-	m.resumeFake() // a new pool continues its own saved cursor
 	return nil
 }
 
@@ -365,8 +425,8 @@ func (m *Engine) RefreshGeo() error {
 	// the published plan if a file needed by an active rule becomes unreadable.
 	m.mu.Lock()
 	s := m.set
-	skipped := make(map[string]bool, len(m.rules.Skipped))
-	for _, rule := range m.rules.Skipped {
+	skipped := make(map[string]bool, len(m.rules.skipped))
+	for _, rule := range m.rules.skipped {
 		skipped[rule] = true
 	}
 	m.mu.Unlock()
@@ -383,23 +443,29 @@ func (m *Engine) applyLocked(s Settings, skipped map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	for _, r := range rs.Skipped {
+	for _, r := range rs.skipped {
 		m.log.Warn("splitroute: rule skipped: its geodata file is missing", "rule", r)
 	}
-	if rs.GeoIPDropped > 0 {
-		m.log.Warn("splitroute: GEOIP ranges past intercept.geoip_routes_max are left out", "routes", rs.GeoIPRoutes, "dropped", rs.GeoIPDropped)
+	if rs.geoIPDropped > 0 {
+		m.log.Warn("splitroute: GEOIP ranges past GeoIPRoutesMax are left out", "routes", rs.geoIPRoutes, "dropped", rs.geoIPDropped)
+	}
+	m.mu.Lock()
+	store, pool := m.cursor, m.pool
+	m.mu.Unlock()
+	if s.DNS != DNSFakeIP {
+		pool = nil
+	} else if pool == nil || pool.pool != s.Prefix() {
+		pool = newFakePool(s.Prefix())
+		if err := m.prepareFake(store, pool); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s.DNS != m.set.DNS || s.Prefix() != m.set.Prefix() || m.rules == nil {
-		m.pool = nil
-		if s.DNS == DNSFakeIP {
-			m.pool = newFakePool(s.Prefix())
-		}
-	}
 	if m.closed {
-		return fmt.Errorf("splitroute: engine closed")
+		return ErrClosed
 	}
+	m.pool = pool
 	s.Include, s.Exclude, s.Rules = slices.Clone(s.Include), slices.Clone(s.Exclude), slices.Clone(s.Rules)
 	m.set, m.rules = s, rs
 	m.invalidateLocked()
@@ -407,14 +473,9 @@ func (m *Engine) applyLocked(s Settings, skipped map[string]bool) error {
 	return nil
 }
 
-// reselectLocked picks the intercepted end and publishes the plan (m.mu
-// held): with an exit in use, the end named so (nil while it is not up:
-// the exit is lost); else the first end. The guard follows in syncGuard,
-// which every caller runs after releasing m.mu. Before Start nothing is
-// selected: the ends have no plan (no routing exists before the claim).
 func (m *Engine) invalidateLocked() {
 	m.epoch++
-	m.hosts = make(map[netip.Addr]time.Time)
+	m.hosts = make(map[netip.Addr]hostRoute)
 	m.conns = make(map[connKey]*connVal)
 	m.forward = make(map[connKey]*connVal)
 	if m.pool != nil {
@@ -426,6 +487,7 @@ func (m *Engine) invalidateLocked() {
 	}
 }
 
+// reselectLocked picks the named egress or the first attached device after Start.
 func (m *Engine) reselectLocked() {
 	via := m.viaLocked()
 	prev := m.cur
@@ -441,21 +503,20 @@ func (m *Engine) reselectLocked() {
 	}
 
 	m.fake.Store(m.pool != nil)
-	m.hook.Store(len(m.peers) > 0 || via != "" || m.set.DNS != DNSOff || len(m.rules.Reject) > 0)
+	m.hook.Store(len(m.peers) > 0 || via != "" || m.set.DNS != DNSOff || len(m.rules.reject) > 0)
 	if via == "" {
-		m.gErr = ""
+		m.gErr = nil
 	}
-	m.changedLocked()
+	m.changeBaseLocked()
 }
 
-// viaLocked is the exit in use: the operator's choice, else
-// intercept.exit; "" none.
+// viaLocked returns the selected egress name, if any.
 func (m *Engine) viaLocked() string {
-	switch {
-	case m.choice.Off:
+	switch m.choice.Mode {
+	case ChoiceOff:
 		return ""
-	case m.choice.Use != "":
-		return m.choice.Use
+	case ChoiceUse:
+		return m.choice.Port
 	}
 	return m.set.Exit
 }
@@ -463,9 +524,9 @@ func (m *Engine) viaLocked() string {
 // syncGuard brings the exit guard to what the settings want (an exit in
 // use; the kill switch unless turned off): opened, changed in place
 // (SetBlock: the DNS capture stays, no window of the old state removed
-// before the new one is up, M50) or closed. Its system calls run outside
+// before the new one is up) or closed. Its system calls run outside
 // m.mu, one at a time. A failure keeps the guard as it was, is reported
-// (exit state unguarded while none is open, guard_error) and retried with
+// (exit state unguarded while none is open) and retried with
 // backoff.
 func (m *Engine) syncGuard() {
 	m.gMu.Lock()
@@ -486,6 +547,10 @@ func (m *Engine) syncGuard() {
 		}
 	case on && g == nil:
 		g, err = m.guardF(GuardOptions{Block: block})
+		if err != nil && g != nil {
+			err = errors.Join(err, g.Close())
+			g = nil
+		}
 		if g == nil && err == nil {
 			err = ErrNoGuard
 		}
@@ -499,17 +564,17 @@ func (m *Engine) syncGuard() {
 	defer m.mu.Unlock()
 	m.guard, m.gBlock = g, gBlock
 	if err == nil {
-		m.gErr = ""
+		m.gErr = nil
 		m.gDelay = 0
 		return
 	}
-	m.gErr = err.Error()
+	m.gErr = err
 	m.log.Error("splitroute: exit guard not as configured: DNS capture or the kill switch may not be enforced; retrying", "err", err, "guard_open", g != nil, "kill_switch", gBlock)
 	if m.gRetry == nil && m.sc != nil {
 		m.gDelay = min(max(m.gDelay*2, guardRetryInitial), guardRetryMax)
 		t := timeshim.NewTimer(m.clock, m.gDelay)
 		m.gRetry = t
-		if m.sc.Go("intercept.guard.retry", func(ctx context.Context) error {
+		if m.sc.Go("splitroute.guard.retry", func(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -540,19 +605,49 @@ func (m *Engine) changedLocked() {
 	m.chg = make(chan struct{})
 }
 
-// plan is the routing plan of the current settings for end a: none for
-// an end that is not the intercepted one.
-func (m *Engine) plan(a *Attachment) Plan {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if a != m.cur || a.ctx.Err() != nil || a.looped.Load() {
-		return Plan{}
+// changeBaseLocked updates route prerequisites independently for each family.
+func (m *Engine) changeBaseLocked() {
+	next := m.basePlanLocked()
+	for _, f := range []Family{IPv4, IPv6} {
+		if m.cur != m.baseOwner || !sameFamilyRoutes(m.base, next, f) {
+			m.routeFloor[familyIndex(f)] = m.gen + 1
+		}
 	}
+	m.base, m.baseOwner = next, m.cur
+	m.changedLocked()
+}
+
+func sameFamilyRoutes(a, b Plan, f Family) bool {
+	v6 := f == IPv6
+	equalPrefixes := func(left, right []netip.Prefix) bool {
+		return slices.EqualFunc(
+			slices.Collect(familyValues(left, v6, netip.Prefix.Addr)),
+			slices.Collect(familyValues(right, v6, netip.Prefix.Addr)),
+			func(a, b netip.Prefix) bool { return a.Masked() == b.Masked() },
+		)
+	}
+	return a.Global == b.Global && a.LANTunnel == b.LANTunnel &&
+		equalPrefixes(a.Include, b.Include) && equalPrefixes(a.Exclude, b.Exclude) &&
+		equalPrefixes(a.Extra, b.Extra) &&
+		slices.Equal(slices.Collect(familyValues(a.TransportPeers, v6, netip.AddrPort.Addr)),
+			slices.Collect(familyValues(b.TransportPeers, v6, netip.AddrPort.Addr)))
+}
+
+func familyValues[T any](values []T, ipv6 bool, addr func(T) netip.Addr) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		for _, v := range values {
+			if addr(v).Is6() == ipv6 && !yield(v) {
+				return
+			}
+		}
+	}
+}
+
+func (m *Engine) basePlanLocked() Plan {
 	s, rs := m.set, m.rules
-	// Using an exit is global.
-	p := Plan{Version: m.gen, TransportPeers: slices.Clone(m.peers), Global: s.Global || m.viaLocked() != "", LANTunnel: s.LANTunnel}
-	p.Include = slices.Concat(s.Include, rs.Tunnel, rs.Reject)
-	p.Exclude = slices.Concat(s.Exclude, rs.Direct)
+	p := Plan{TransportPeers: slices.Clone(m.peers), Global: s.Global || m.viaLocked() != "", LANTunnel: s.LANTunnel}
+	p.Include = slices.Concat(s.Include, rs.tunnel, rs.reject)
+	p.Exclude = slices.Concat(s.Exclude, rs.direct)
 	for _, peer := range m.peers {
 		ip := peer.Addr()
 		p.Exclude = append(p.Exclude, netip.PrefixFrom(ip, ip.BitLen()))
@@ -566,9 +661,6 @@ func (m *Engine) plan(a *Attachment) Plan {
 	case DNSReal:
 		d := s.DNSAddr()
 		p.Extra = append(p.Extra, netip.PrefixFrom(d, d.BitLen()))
-		for _, a := range slices.SortedFunc(maps.Keys(m.hosts), netip.Addr.Compare) {
-			p.Extra = append(p.Extra, netip.PrefixFrom(a, a.BitLen()))
-		}
 	}
 	if m.tcp.port != 0 && (s.DNS != DNSOff || m.viaLocked() != "") {
 		for _, a := range []netip.Addr{m.tcpSource(IPv4), m.tcpSource(IPv6)} {
@@ -581,24 +673,41 @@ func (m *Engine) plan(a *Attachment) Plan {
 	return p
 }
 
-// Attach connects an access device to the engine.
-// Every end gets one; only the selected end (the exit in use, else the
-// first end) has a plan and hooks, the others route only their own
-// targets. Its goroutines (DNS answers, the sweeper) run in a child of sc.
+func (m *Engine) plan(a *Attachment) Plan {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a != m.cur || a.ctx.Err() != nil || a.looped.Load() {
+		return Plan{}
+	}
+	p := m.base
+	p.Generation = m.gen
+	p.Include, p.Exclude, p.DNS = slices.Clone(p.Include), slices.Clone(p.Exclude), slices.Clone(p.DNS)
+	p.Extra, p.TransportPeers = slices.Clone(p.Extra), slices.Clone(p.TransportPeers)
+	for _, addr := range slices.SortedFunc(maps.Keys(m.hosts), netip.Addr.Compare) {
+		p.Extra = append(p.Extra, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return p
+}
+
+// Attach connects a device to the engine. Only the selected port gets
+// a routing plan. The attachment's workers run in a child of sc.
 func (m *Engine) Attach(sc *lifecycle.Scope, end Port) (*Attachment, error) {
 	if sc == nil {
-		return nil, &FieldError{Field: "scope", Err: errors.New("required")}
+		return nil, &FieldError{Field: "Scope", Err: errors.New("required")}
 	}
-	child, err := sc.Child("splitroute", lifecycle.Isolate(func(err error) { m.log.Warn("intercept", "err", err) }))
+	child, err := sc.Child("splitroute", lifecycle.Isolate(func(err error) { m.log.Warn("splitroute: attachment worker", "err", err) }))
 	if err != nil {
 		return nil, fmt.Errorf("splitroute: attach: %w", err)
 	}
 	a := &Attachment{m: m, end: end, sc: child, ctx: child.Context()}
+	if end.OnInject != nil {
+		a.injections = make(chan packetInjection, cap(m.sem))
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		child.Close(nil)
-		return nil, fmt.Errorf("splitroute: engine closed")
+		return nil, ErrClosed
 	}
 	m.ends = append(m.ends, a)
 	m.reselectLocked()
@@ -610,6 +719,12 @@ func (m *Engine) Attach(sc *lifecycle.Scope, end Port) (*Attachment, error) {
 	}); err != nil {
 		a.Close()
 		return nil, fmt.Errorf("splitroute: attach: %w", err)
+	}
+	if end.OnInject != nil {
+		if err := child.Go("splitroute.inject", a.injectLoop); err != nil {
+			a.Close()
+			return nil, fmt.Errorf("splitroute: attach: %w", err)
+		}
 	}
 	m.syncGuard()
 	return a, nil
@@ -643,12 +758,14 @@ func (a *Attachment) Err() error {
 	return nil
 }
 
-// Attachment handles packets and route updates for one access device.
+// Attachment handles packets and route updates for one device.
 type Attachment struct {
-	m   *Engine
-	end Port
-	sc  *lifecycle.Scope
-	ctx context.Context // sc's: ends with release
+	m          *Engine
+	end        Port
+	injections chan packetInjection
+	receipts   [2]routeReadback // guarded by the engine state lock
+	sc         *lifecycle.Scope
+	ctx        context.Context // sc's: ends with release
 
 	attempted atomic.Uint64 // latest generation processed by the device watcher
 	ack       sync.Mutex
@@ -656,6 +773,7 @@ type Attachment struct {
 	looped    atomic.Bool
 }
 
+// Plan returns a copy of the current routing plan.
 func (a *Attachment) Plan() Plan { return a.m.plan(a) }
 
 // Watch calls changed now and after each plan change until ctx ends.
@@ -677,6 +795,56 @@ func (a *Attachment) Watch(ctx context.Context, onChange func()) {
 		case <-ch:
 		}
 	}
+}
+
+type routeReadback struct {
+	receipt RouteReceipt
+	latest  uint64
+}
+
+// Ack publishes a family's latest readiness and route readback. Serialize
+// observations of each family at the device. An older verified generation
+// cannot overwrite a newer one, and a zero generation withdraws verification
+// immediately. Reports for future generations and detached ports are ignored.
+func (a *Attachment) Ack(f Family, receipt RouteReceipt) {
+	if f != IPv4 && f != IPv6 {
+		return
+	}
+	m := a.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a.ctx.Err() != nil || a.looped.Load() || receipt.Generation > m.gen {
+		return
+	}
+	state := &a.receipts[familyIndex(f)]
+	if receipt.Generation != 0 {
+		if receipt.Generation < state.latest {
+			return
+		}
+		state.latest = receipt.Generation
+	}
+	state.receipt = receipt
+}
+
+func familyIndex(f Family) int {
+	if f == IPv6 {
+		return 1
+	}
+	return 0
+}
+
+func (a *Attachment) receiptLocked(f Family, now time.Time) RouteReceipt {
+	r := a.receipts[familyIndex(f)].receipt
+	if a.ctx.Err() != nil || a.looped.Load() || r.Err != nil ||
+		!r.ValidUntil.IsZero() && !now.Before(r.ValidUntil) {
+		return RouteReceipt{}
+	}
+	return r
+}
+
+func (a *Attachment) readyLocked(f Family, now time.Time) bool {
+	r := a.receiptLocked(f, now)
+	return r.Ready || r.Generation != 0
 }
 
 // advance wakes queries after the installation attempt for gen. The device owns the readback result.
@@ -718,6 +886,34 @@ func (a *Attachment) waitAttempt(gen uint64) {
 	}
 }
 
+type packetInjection struct {
+	data  []byte
+	epoch uint64
+}
+
+func (a *Attachment) injectLoop(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case packet := <-a.injections:
+			a.m.mu.Lock()
+			valid := a.currentLocked(packet.epoch)
+			a.m.mu.Unlock()
+			if valid {
+				a.end.OnInject(packet.data)
+			}
+		}
+	}
+}
+
+func (a *Attachment) injectPacket(b []byte, epoch uint64) {
+	select {
+	case a.injections <- packetInjection{data: b, epoch: epoch}:
+	default: // the device cannot keep up
+	}
+}
+
 // Outbound answers DNS queries to the DNS address, translates fake
 // addresses to the exit side's and drops reject ranges and unknown fake
 // addresses.
@@ -751,18 +947,18 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 	}
 	if f.Proto == pkt.ProtoTCP {
 		if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) {
-			echo := a.tcpReplyLocked(b, f)
+			echo, epoch := a.tcpReplyLocked(b, f), m.epoch
 			m.mu.Unlock()
-			if echo && a.end.OnInject != nil {
-				a.end.OnInject(b)
+			if echo && a.injections != nil {
+				a.injectPacket(slices.Clone(b), epoch)
 			}
 			return Drop
 		}
 		if f.Dst.Port() == 53 && (m.viaLocked() != "" || m.set.DNS != DNSOff && dst == m.set.DNSAddr()) {
-			redirect := a.tcpRedirectLocked(b, f, now)
+			redirect, epoch := a.tcpRedirectLocked(b, f, now), m.epoch
 			m.mu.Unlock()
-			if redirect && a.end.OnInject != nil {
-				a.end.OnInject(b)
+			if redirect && a.injections != nil {
+				a.injectPacket(slices.Clone(b), epoch)
 			}
 			return Drop
 		}
@@ -777,11 +973,12 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 			a.answerAsync(b, epoch)
 			return Drop
 		}
-		if !a.routedLocked(dst.Is6()) {
+		if !a.routedLocked(family(dst.Is6()), now) {
+			epoch := m.epoch
 			m.mu.Unlock()
-			if u := pkt.Unreachable(b); u != nil {
-				if a.end.OnInject != nil {
-					a.end.OnInject(u)
+			if a.injections != nil {
+				if u := pkt.Unreachable(b); u != nil {
+					a.injectPacket(u, epoch)
 				}
 			}
 			return Drop
@@ -796,7 +993,7 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 		return Drop
 	}
 	if m.pool != nil && m.pool.pool.Contains(dst) {
-		if !a.routedLocked(false) {
+		if !a.routedLocked(IPv4, now) {
 			m.mu.Unlock()
 			return Drop
 		}
@@ -872,7 +1069,7 @@ func (a *Attachment) sweep() {
 		m.mu.Lock()
 		m.tcp.expire(now)
 		n := len(m.hosts)
-		maps.DeleteFunc(m.hosts, func(_ netip.Addr, until time.Time) bool { return !now.Before(until) })
+		maps.DeleteFunc(m.hosts, func(_ netip.Addr, route hostRoute) bool { return !now.Before(route.until) })
 		if len(m.hosts) != n {
 			m.changedLocked()
 		}
@@ -928,6 +1125,7 @@ func (a *Attachment) goTracked(f func()) bool {
 
 type dnsResponse struct {
 	data       []byte
+	hosts      []netip.Addr
 	generation uint64
 	family     Family
 }
@@ -992,7 +1190,9 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 			return !ip.IsValid() || (x.Type == dnsx.TypeA && !ip.Is4()) || (x.Type == dnsx.TypeAAAA && !ip.Is6())
 		})
 		routed, gen := a.routeHosts(addrs, epoch)
-		return routeReply(x, routed, realTTL, gen)
+		r := routeReply(x, routed, realTTL, gen)
+		r.hosts = routed
+		return r
 	}
 	return reply(x, dnsx.RCodeOK, addrs, realTTL)
 }
@@ -1001,7 +1201,7 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 // side resolved it (an IPv4 address: the pool is IPv4; other types get
 // an empty answer).
 func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
-	version := a.routeVersion(false)
+	version := a.routeGeneration(IPv4)
 	if x.Type != dnsx.TypeA || version == 0 {
 		return reply(x, dnsx.RCodeOK, nil, 0)
 	}
@@ -1015,8 +1215,12 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 	p := m.pool
 	e := p.lookup(x.Name, now)
 	if e == nil {
+		want := p.want
 		m.mu.Unlock()
-		m.log.Warn("splitroute: fake-IP pool exhausted", "pool", p.pool)
+		if want.IsValid() {
+			a.goTracked(func() { m.saveFake(p, want) })
+		}
+		m.log.Warn("splitroute: fake-IP allocation unavailable", "pool", p.pool)
 		return reply(x, dnsx.RCodeServFail, nil, 0)
 	}
 	fake, want := e.addr, p.want
@@ -1054,7 +1258,7 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 			}
 		}
 	}
-	if a.routeVersion(false) != version {
+	if a.routeGeneration(IPv4) != version {
 		return reply(x, dnsx.RCodeOK, nil, 0)
 	}
 	return routeReply(x, []netip.Addr{fake}, FakeTTL, version)
@@ -1105,7 +1309,7 @@ func (a *Attachment) local(name string) ([]netip.Addr, dnsx.RCode) {
 			return nil, dnsx.RCodeNXDomain
 		}
 		if ctx.Err() != nil && a.ctx.Err() == nil {
-			a.m.log.Warn("splitroute: the host's resolver did not answer; it must not point at the intercept DNS address", "name", name)
+			a.m.log.Warn("splitroute: the host's resolver did not answer; it must not point at the engine DNS address", "name", name)
 		}
 		return nil, dnsx.RCodeServFail
 	}
@@ -1120,50 +1324,67 @@ func (a *Attachment) local(name string) ([]netip.Addr, dnsx.RCode) {
 // tunnel names) and waits until they are installed.
 func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64) ([]netip.Addr, uint64) {
 	m := a.m
-	until := m.clock.Now().Add(hostLife)
+	now := m.clock.Now()
 	m.mu.Lock()
-	if !a.currentLocked(epoch) {
+	if !a.currentLocked(epoch) || len(addrs) == 0 {
 		m.mu.Unlock()
 		return nil, 0
 	}
+	f := family(addrs[0].Is6())
+	needed := m.routeFloor[familyIndex(f)]
 	added := false
-	for _, x := range addrs {
-		if a.isPeerLocked(x) {
+	for _, ip := range addrs {
+		if a.isPeerLocked(ip) {
 			continue
 		}
-		if _, ok := m.hosts[x]; !ok {
+		r, ok := m.hosts[ip]
+		if !ok {
 			if len(m.hosts) >= m.maxHosts {
-				m.log.Warn("splitroute: too many real-mode host routes; name not routed", "addr", x.String())
 				continue
 			}
+			r.generation = m.gen + 1
 			added = true
 		}
-		m.hosts[x] = until
+		r.until = now.Add(hostLife)
+		m.hosts[ip] = r
+		needed = max(needed, r.generation)
 	}
 	if added {
 		m.changedLocked()
 	}
-	gen := m.gen
+	pending := a.receiptLocked(f, now).Generation < needed
 	m.mu.Unlock()
-	a.waitAttempt(gen)
+	if pending {
+		a.waitAttempt(needed)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now = m.clock.Now()
+	if !a.currentLocked(epoch) || !a.routedLocked(f, now) {
+		return nil, 0
+	}
+	verified := a.receiptLocked(f, now).Generation
+	needed = m.routeFloor[familyIndex(f)]
 	return slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
-		_, installed := m.hosts[ip]
-		return !a.currentLocked(epoch) || !installed || !a.routedLocked(ip.Is6())
-	}), m.gen
+		r, present := m.hosts[ip]
+		if !present || r.generation > verified || !now.Before(r.until) {
+			return true
+		}
+		needed = max(needed, r.generation)
+		return false
+	}), needed
 }
 
-// routedLocked reports whether the selected end verified the current plan for this family.
-func (a *Attachment) routedLocked(ipv6 bool) bool {
-	return a == a.m.cur && a.ctx.Err() == nil && a.receipt(family(ipv6))
+// routedLocked reports whether the selected device verified the required base routes.
+func (a *Attachment) routedLocked(f Family, now time.Time) bool {
+	return a == a.m.cur && a.receiptLocked(f, now).Generation >= a.m.routeFloor[familyIndex(f)]
 }
 
-func (a *Attachment) routeVersion(ipv6 bool) uint64 {
+func (a *Attachment) routeGeneration(f Family) uint64 {
 	a.m.mu.Lock()
 	defer a.m.mu.Unlock()
-	if a.routedLocked(ipv6) {
-		return a.m.gen
+	if a.routedLocked(f, a.m.clock.Now()) {
+		return a.m.routeFloor[familyIndex(f)]
 	}
 	return 0
 }
@@ -1172,7 +1393,7 @@ func (a *Attachment) routeVersion(ipv6 bool) uint64 {
 // the addresses of the dnsx.Query's family; none of IPv6 when the exit
 // carries no IPv6.
 func (a *Attachment) answerExit(x dnsx.Query) dnsResponse {
-	version := a.routeVersion(x.Type == dnsx.TypeAAAA)
+	version := a.routeGeneration(family(x.Type == dnsx.TypeAAAA))
 	if x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA || version == 0 {
 		return reply(x, dnsx.RCodeOK, nil, 0)
 	}
@@ -1188,7 +1409,7 @@ func (a *Attachment) answerExit(x dnsx.Query) dnsResponse {
 		}
 		return reply(x, dnsx.RCodeServFail, nil, 0)
 	}
-	if a.routeVersion(x.Type == dnsx.TypeAAAA) != version {
+	if a.routeGeneration(family(x.Type == dnsx.TypeAAAA)) != version {
 		return reply(x, dnsx.RCodeOK, nil, 0)
 	}
 	var out []netip.Addr
@@ -1204,8 +1425,24 @@ func (a *Attachment) answerExit(x dnsx.Query) dnsResponse {
 func clampTTL(d time.Duration) time.Duration { return min(max(d, minTTL), maxTTL) }
 
 func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse) bool {
-	return a.currentLocked(epoch) && (response.generation == 0 ||
-		response.generation == a.m.gen && a.receipt(response.family))
+	if !a.currentLocked(epoch) {
+		return false
+	}
+	if response.generation == 0 {
+		return true
+	}
+	now := a.m.clock.Now()
+	r := a.receiptLocked(response.family, now)
+	if !a.routedLocked(response.family, now) || r.Generation < response.generation {
+		return false
+	}
+	for _, ip := range response.hosts {
+		h, ok := a.m.hosts[ip]
+		if !ok || h.generation > r.Generation || !now.Before(h.until) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Attachment) currentLocked(epoch uint64) bool {

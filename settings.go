@@ -7,7 +7,7 @@ import (
 	"slices"
 )
 
-// DNSMode is intercept.dns.mode.
+// DNSMode chooses how DNS queries and matching names are handled.
 type DNSMode uint8
 
 // DNS modes.
@@ -17,11 +17,11 @@ const (
 	// tunnel rule get host routes into the device for their addresses.
 	DNSReal
 	// DNSFakeIP answers names hit by a tunnel rule with an address of
-	// the pool, mapped to the exit side's resolution (dns.resolve).
+	// the pool, mapped to an address resolved by the attached device.
 	DNSFakeIP
 )
 
-// ParseDNSMode parses dns.mode ("" is off).
+// ParseDNSMode parses a DNS mode ("" is off).
 func ParseDNSMode(s string) (DNSMode, error) {
 	switch s {
 	case "", "off":
@@ -31,11 +31,10 @@ func ParseDNSMode(s string) (DNSMode, error) {
 	case "fake-ip":
 		return DNSFakeIP, nil
 	}
-	return 0, &FieldError{Field: "dns.mode", Err: fmt.Errorf("%q: want off, real or fake-ip", s)}
+	return 0, &FieldError{Field: "DNS", Err: fmt.Errorf("%q: want off, real or fake-ip", s)}
 }
 
-// DefaultPool is the dns.pool default: the benchmarking range (RFC 2544),
-// never used on real networks.
+// DefaultPool is the default IPv4 pool, from the RFC 2544 benchmarking range.
 var DefaultPool = netip.MustParsePrefix("198.18.0.0/16")
 
 // Settings configure the routing policy and DNS mode.
@@ -43,28 +42,24 @@ type Settings struct {
 	Include []netip.Prefix
 	Exclude []netip.Prefix
 	Rules   []string
-	// Exit is intercept.exit: the access end (its local form name) used
-	// as the exit: everything is intercepted into it, DNS
-	// included; "" none. The operator's exit.use and exit.off override
-	// it.
+	// Exit names the port that should carry all traffic, including DNS.
+	// Empty leaves egress selection to the routing policy. Choice can override it.
 	Exit string
-	// Pool is dns.pool: an IPv4 range; its first address is the DNS
-	// address the engine answers on (both dns modes), the rest the fake
-	// addresses (fake-ip).
-	Pool   netip.Prefix
-	Global bool
-	DNS    DNSMode
-	// NoKillSwitch is intercept.no_kill_switch: when the exit is
-	// lost, traffic falls back to the host's routes instead of being
-	// unreachable.
+	// Pool is the IPv4 range used for DNS and fake addresses. Its first
+	// usable address serves DNS. Fake addresses use the remaining usable addresses.
+	Pool netip.Prefix
+	// TCPSource6 overrides the synthetic peer address used for redirected IPv6
+	// TCP DNS. The default is fd73:7264:6e73::1. Choose a dedicated address
+	// outside the deployment's other routes and address assignments.
+	TCPSource6 netip.Addr
+	Global     bool
+	DNS        DNSMode
+	// NoKillSwitch allows fallback to system routing when the exit is lost.
 	NoKillSwitch bool
-	// LANTunnel is intercept.lan tunnel: the local network
-	// is intercepted too where the plan covers it (global, an exit);
-	// false (direct, the default) keeps it on the host's routes.
+	// LANTunnel also intercepts LAN traffic where the routing plan covers it.
 	LANTunnel bool
-	// GeoIPRoutesMax is intercept.geoip_routes_max: the routes GEOIP
-	// rules expand to at most (0 = DefaultGeoIPRoutes, negative = no
-	// cap).
+	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
+	// A negative value removes the limit.
 	GeoIPRoutesMax int
 }
 
@@ -77,6 +72,7 @@ func (s Settings) Active() bool {
 // address.
 func (s Settings) DNSAddr() netip.Addr { return s.Prefix().Addr().Next() }
 
+// Prefix returns the masked IPv4 pool or DefaultPool.
 func (s Settings) Prefix() netip.Prefix {
 	if !s.Pool.IsValid() {
 		return DefaultPool
@@ -86,30 +82,31 @@ func (s Settings) Prefix() netip.Prefix {
 
 // Validate checks the settings; name rules need a dns mode.
 func (s Settings) Validate() error {
+	var invalid Errors
 	if s.DNS > DNSFakeIP {
-		return &FieldError{Field: "dns.mode", Err: errors.New("unknown mode")}
+		invalid = append(invalid, &FieldError{Field: "DNS", Err: errors.New("unknown mode")})
 	}
-	for _, prefixes := range [][]netip.Prefix{s.Include, s.Exclude} {
-		for _, p := range prefixes {
+	for _, group := range []struct {
+		field    string
+		prefixes []netip.Prefix
+	}{{"Include", s.Include}, {"Exclude", s.Exclude}} {
+		for i, p := range group.prefixes {
 			if !p.IsValid() || p.Addr().Is4In6() {
-				return &FieldError{Field: "prefixes", Err: errors.New("invalid IP prefix")}
+				invalid = append(invalid, &FieldError{Field: fmt.Sprintf("%s[%d]", group.field, i), Err: errors.New("invalid IP prefix")})
 			}
 		}
 	}
-
 	p := s.Prefix()
 	if !p.Addr().Is4() || p.Bits() > 30 {
-		return &FieldError{Field: "dns.pool", Err: errors.New("want an IPv4 CIDR of at least 4 addresses")}
+		invalid = append(invalid, &FieldError{Field: "Pool", Err: errors.New("want an IPv4 CIDR of at least 4 addresses")})
 	}
-	if _, err := Compile(RulesConfig{Rules: s.Rules, GeoIPRoutesMax: s.GeoIPRoutesMax}); err != nil {
-		return err
+	if a := s.TCPSource6; a.IsValid() && (!a.Is6() || a.Is4In6() || !a.IsGlobalUnicast() || a.Zone() != "") {
+		invalid = append(invalid, &FieldError{Field: "TCPSource6", Err: errors.New("want an unzoned IPv6 unicast address")})
 	}
-	if s.DNS == DNSOff {
-		for _, r := range s.Rules {
-			if x, err := ParseRule(r); err == nil && x.named() {
-				return &FieldError{Field: "rules", Err: fmt.Errorf("%q needs real or fake-ip DNS", r)}
-			}
-		}
+	_, ruleErrors := parseRules(s.Rules, s.DNS == DNSOff)
+	invalid = append(invalid, ruleErrors...)
+	if len(invalid) != 0 {
+		return invalid
 	}
 	return nil
 }

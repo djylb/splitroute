@@ -5,8 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"runtime"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +15,6 @@ import (
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx/pkt"
-	"runtime"
 )
 
 // fakeGuard records the exit guard's state; fail makes the next open or
@@ -83,18 +83,21 @@ func addEnd(t *testing.T, m *Engine, sc *lifecycle.Scope, cred int64, name strin
 		return []netip.Addr{addr("203.0.113.7"), addr("2001:db8::7")}, time.Minute, nil
 	}
 	var err error
-	e.i, err = m.Attach(sc, Port{ID: cred, Name: name, OnReady: func(f Family) bool { return f != IPv6 || !no6 },
-		OnReadback: func(f Family) RouteReceipt {
-			if f == IPv6 && no6 {
-				return RouteReceipt{}
-			}
-			return RouteReceipt{Generation: m.gen}
-		}, OnResolve: resolve, OnInject: func(b []byte) { e.inj <- b }})
+	e.i, err = m.Attach(sc, Port{ID: cred, Name: name, OnResolve: resolve, OnInject: func(b []byte) { e.inj <- b }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.release = e.i.Close
+	e.verify(!no6)
 	return e
+}
+
+func (e *exitEnd) verify(v6 bool) {
+	generation := e.i.Plan().Generation
+	e.i.Ack(IPv4, RouteReceipt{Generation: generation, Ready: true})
+	if v6 {
+		e.i.Ack(IPv6, RouteReceipt{Generation: generation, Ready: true})
+	}
 }
 
 func (e *exitEnd) next(t *testing.T) []byte {
@@ -120,20 +123,11 @@ func TestExitFamilyWithdrawnDuringResolution(t *testing.T) {
 	if err := m.Start(sc, StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	var v6 atomic.Bool
-	v6.Store(true)
 	e := &exitEnd{inj: make(chan []byte, 1)}
 	e.i, err = m.Attach(sc, Port{
 		ID: 1, Name: "office",
-		OnReady: func(f Family) bool { return f != IPv6 || v6.Load() },
-		OnReadback: func(f Family) RouteReceipt {
-			if f == IPv6 && !v6.Load() {
-				return RouteReceipt{}
-			}
-			return RouteReceipt{Generation: m.gen}
-		},
 		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
-			v6.Store(false)
+			e.i.Ack(IPv6, RouteReceipt{})
 			return []netip.Addr{addr("2001:db8::7")}, time.Minute, nil
 		},
 		OnInject: func(b []byte) { e.inj <- b },
@@ -143,9 +137,10 @@ func TestExitFamilyWithdrawnDuringResolution(t *testing.T) {
 	}
 	e.release = e.i.Close
 	t.Cleanup(e.release)
-	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "office"}, ValidateOnly: false}); err != nil {
+	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "office"}, ValidateOnly: false}); err != nil {
 		t.Fatal(err)
 	}
+	e.verify(true)
 	if e.i.Outbound(query("example.com", dnsx.TypeAAAA)) != Drop {
 		t.Fatal("DNS query escaped")
 	}
@@ -195,14 +190,15 @@ func TestContractA10Exit(t *testing.T) {
 	if open, _ := g.state(); open {
 		t.Fatal("guard without an exit")
 	}
-	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "nowhere"}, ValidateOnly: false}); err == nil || !errors.Is(err, ErrNoPort) {
+	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "nowhere"}, ValidateOnly: false}); err == nil || !errors.Is(err, ErrNoPort) {
 		t.Fatalf("unknown exit: %v", err)
 	}
-	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "office"}, ValidateOnly: true}); err != nil || m.Exits().State != ExitOff {
+	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "office"}, ValidateOnly: true}); err != nil || m.Exits().State != ExitOff {
 		t.Fatalf("dry run applied: %v", err)
 	}
-	x, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "office"}, ValidateOnly: false})
-	if err != nil || x.State != ExitUp || x.Use != "office" || x.From != "choice" || !x.KillSwitch {
+	x, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "office"}, ValidateOnly: false})
+	office.verify(true)
+	if err != nil || x.State != ExitLost || m.Exits().State != ExitUp || x.Use != "office" || x.From != "choice" || !x.KillSwitch {
 		t.Fatalf("use: %+v %v", x, err)
 	}
 	if p := office.i.Plan(); !p.Global || home.i.Plan().Active() {
@@ -227,12 +223,13 @@ func TestContractA10Exit(t *testing.T) {
 	}
 
 	// An IPv4-only exit: AAAA is empty and IPv6 is answered unreachable.
-	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "home"}, ValidateOnly: false}); err != nil || !home.i.Plan().Global || office.i.Plan().Active() {
+	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "home"}, ValidateOnly: false}); err != nil || !home.i.Plan().Global || office.i.Plan().Active() {
 		t.Fatalf("switch: %v", err)
 	}
 	if open, _ := g.state(); !open || g.opens != 1 {
 		t.Fatalf("guard reopened on switch: %d", g.opens)
 	}
+	home.verify(false)
 	v6 := tcp6(addr("fd00::2"), addr("2001:db8::99"))
 	if v := home.i.Outbound(v6); v != Drop {
 		t.Fatal("IPv6 sent to an IPv4-only exit")
@@ -266,7 +263,7 @@ func TestContractA10Exit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m2.Start(sc, StartOptions{Choice: Choice{Use: "home"}}); err != nil {
+	if err := m2.Start(sc, StartOptions{Choice: Choice{Mode: ChoiceUse, Port: "home"}}); err != nil {
 		t.Fatal(err)
 	}
 	if open, block := g2.state(); !open || !block || m2.Exits().State != ExitLost {
@@ -294,7 +291,7 @@ func TestContractA10Exit(t *testing.T) {
 	if x := m.Exits(); x.Use != "home" {
 		t.Fatalf("the choice must override intercept.exit: %+v", x)
 	}
-	if x, err := m.SetEgress(EgressOptions{Choice: Choice{Off: true}}); err != nil || x.State != ExitOff || x.Use != "" {
+	if x, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceOff}}); err != nil || x.State != ExitOff || x.Use != "" {
 		t.Fatalf("off: %+v", x)
 	}
 	if open, _ := g.state(); open || office.i.Plan().Global {
@@ -309,7 +306,7 @@ func TestExitNeedsGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Use: "x"}, ValidateOnly: false}); err == nil || !errors.Is(err, ErrNoGuard) {
+	if _, err := m.SetEgress(EgressOptions{Choice: Choice{Mode: ChoiceUse, Port: "x"}, ValidateOnly: false}); err == nil || !errors.Is(err, ErrNoGuard) {
 		t.Fatalf("%v", err)
 	}
 }
@@ -332,7 +329,7 @@ func TestContractGuardAfterClaim(t *testing.T) {
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	clk := timeshim.NewFake(time.Unix(1000, 0))
-	choice := Choice{Use: "office"}
+	choice := Choice{Mode: ChoiceUse, Port: "office"}
 	var order []string
 	g := &fakeGuard{}
 	guard := func(o GuardOptions) (Guard, error) { order = append(order, "guard"); return g.fn(o) }
@@ -356,6 +353,7 @@ func TestContractGuardAfterClaim(t *testing.T) {
 	if err := m.Start(sc, StartOptions{Choice: choice}); err != nil {
 		t.Fatal(err)
 	}
+	e.verify(true)
 	if len(order) != 2 || order[0] != "claim" || order[1] != "guard" || !e.i.Plan().Global || m.Exits().State != ExitUp {
 		t.Fatalf("order %v state %+v", order, m.Exits())
 	}
@@ -379,7 +377,7 @@ func TestContractGuardAfterClaim(t *testing.T) {
 	if open, _ := g2.state(); open || e2.i.Plan().Active() {
 		t.Fatal("host effects without the claim")
 	}
-	if x := m2.Exits(); x.State != ExitUnguarded || x.Guard == "" {
+	if x := m2.Exits(); x.State != ExitUnguarded || x.Guard == nil {
 		t.Fatalf("held claim: %+v", x)
 	}
 }
@@ -402,11 +400,12 @@ func TestContractGuardFailureVisible(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	addEnd(t, m, sc, 2, "office", false)
-	if err := m.Start(sc, StartOptions{Choice: Choice{Use: "office"}}); err != nil {
+	e := addEnd(t, m, sc, 2, "office", false)
+	if err := m.Start(sc, StartOptions{Choice: Choice{Mode: ChoiceUse, Port: "office"}}); err != nil {
 		t.Fatal(err)
 	}
-	if x := m.Exits(); x.State != ExitUnguarded || x.Guard == "" {
+	e.verify(true)
+	if x := m.Exits(); x.State != ExitUnguarded || x.Guard == nil {
 		t.Fatalf("failed install shown as %+v", x)
 	}
 	if err := clk.WaitPending(t.Context(), 2); err != nil {
@@ -423,7 +422,7 @@ func TestContractGuardFailureVisible(t *testing.T) {
 	if open, block := g.state(); !open || !block {
 		t.Fatal("a failed change dropped the guard")
 	}
-	if x := m.Exits(); x.State != ExitUnguarded || !x.KillSwitch || x.Guard == "" {
+	if x := m.Exits(); x.State != ExitUnguarded || !x.KillSwitch || x.Guard == nil {
 		t.Fatalf("failed change shown as %+v", x)
 	}
 	if err := clk.WaitPending(t.Context(), 2); err != nil {
@@ -442,5 +441,83 @@ func waitUntil(t *testing.T, f func() bool) {
 			t.Fatal("condition not reached")
 		}
 		runtime.Gosched()
+	}
+}
+
+func TestReadbackSurvivesUnrelatedPlanChanges(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1000, 0))
+	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
+	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
+	cfg := Config{Clock: clk, Policy: Settings{Exit: "office", DNS: DNSReal}, OnGuard: new(fakeGuard).fn}
+	m, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(sc, StartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	port := addEnd(t, m, sc, 1, "office", false)
+	original := port.i.Plan().Generation
+	v6 := tcp6(addr("fd00::2"), addr("2001:db8::99"))
+	if port.i.Outbound(v6) != Pass {
+		t.Fatal("verified IPv6 was blocked")
+	}
+
+	// A new IPv4 host requires readback for its own DNS answer. It does
+	// not invalidate either family's already verified base routes.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	m.mu.Lock()
+	epoch := m.epoch
+	m.mu.Unlock()
+	host := addr("192.0.2.81")
+	got := make(chan []netip.Addr, 1)
+	if err := sc.Go("test.route", func(context.Context) error {
+		routes, _ := port.i.routeHosts([]netip.Addr{host}, epoch)
+		got <- routes
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := clk.WaitPending(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	updated := port.i.Plan().Generation
+	if updated <= original || port.i.Outbound(v6) != Pass || m.Exits().State != ExitUp {
+		t.Fatalf("host route invalidated existing routes at generation %d", updated)
+	}
+	port.i.advance(updated)
+	select {
+	case routes := <-got:
+		if len(routes) != 0 {
+			t.Fatalf("returned unverified host routes %v", routes)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	port.i.Ack(IPv4, RouteReceipt{Generation: updated})
+	if routes, _ := port.i.routeHosts([]netip.Addr{host}, epoch); !slices.Equal(routes, []netip.Addr{host}) {
+		t.Fatalf("verified host route missing: %v", routes)
+	}
+	port.i.Ack(IPv4, RouteReceipt{Generation: original})
+	if routes, _ := port.i.routeHosts([]netip.Addr{host}, epoch); len(routes) != 1 {
+		t.Fatal("stale acknowledgement replaced newer readback")
+	}
+	port.i.Ack(IPv4, RouteReceipt{})
+	port.i.Ack(IPv4, RouteReceipt{Generation: original})
+	if state := m.Exits().Items[0]; state.IPv4 || !state.IPv6 {
+		t.Fatalf("a stale readback revived the withdrawn family: %+v", state)
+	}
+	port.i.Ack(IPv4, RouteReceipt{Generation: updated})
+	cfg.Policy.Exclude = []netip.Prefix{pfx("192.0.2.52/32")}
+	if err := m.SetPolicy(cfg.Policy); err != nil {
+		t.Fatal(err)
+	}
+	if state := m.Exits().Items[0]; state.IPv4 || !state.IPv6 || port.i.Outbound(v6) != Pass {
+		t.Fatalf("IPv4 policy change affected the wrong receipts: %+v", state)
+	}
+	port.i.Ack(IPv6, RouteReceipt{})
+	if port.i.Outbound(v6) != Drop {
+		t.Fatal("IPv6 route survived withdrawal")
 	}
 }
