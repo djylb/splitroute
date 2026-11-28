@@ -1,7 +1,7 @@
 # splitroute
 
 A device-independent routing engine for IP packets. The engine compiles
-ordered domain and IP rules, intercepts UDP DNS, translates fake IPv4
+ordered domain and IP rules, intercepts UDP and TCP DNS, translates fake IPv4
 addresses, and manages the policy for a selected egress. Real-address
 DNS replies for tunneled destinations wait for route readback.
 
@@ -11,6 +11,10 @@ DNS replies for tunneled destinations wait for route readback.
   live route readback. Apply the current `Plan` on every `Watch` callback.
   Return its exact generation from `OnReadback` only after verifying the
   installed routes and address family.
+- `Config.OnListenTCP` opens an unmarked wildcard TCP listener. It must
+  share the device's network namespace so its synthetic-peer route
+  returns replies through the packet hook. The kernel manages TCP and the
+  listener applies the same DNS policy as UDP.
 - `SetEgress` selects a named device. The host supplies DNS capture and
   kill-switch operations through `OnGuard`.
 - `SetTransportPeers` publishes physical-path exceptions with the route

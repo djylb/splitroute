@@ -163,8 +163,13 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 	peers = slices.Compact(peers)
 	if !slices.Equal(peers, m.peers) {
 		m.peers = peers
+		m.peerIPs = make(map[netip.Addr]struct{}, len(peers))
+		for _, peer := range peers {
+			ip := peer.Addr()
+			m.peerIPs[ip] = struct{}{}
+			delete(m.hosts, ip)
+		}
 		m.hook.Store(len(peers) > 0 || m.viaLocked() != "" || m.set.DNS != DNSOff || len(m.rules.Reject) > 0)
-		m.invalidateLocked()
 		m.changedLocked()
 	}
 	return nil

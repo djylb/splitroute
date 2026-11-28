@@ -67,6 +67,8 @@ type Config struct {
 	MaxInflight     int
 	MaxHostRoutes   int
 	PrivatePrefixes []netip.Prefix
+	// OnListenTCP opens an unmarked dual-stack wildcard TCP listener on a free port.
+	OnListenTCP func(context.Context) (net.Listener, error)
 }
 
 // StartOptions restore state before host routing is enabled.
@@ -90,6 +92,7 @@ type Engine struct {
 	privatePrefixes []netip.Prefix
 	epoch           uint64
 	peers           []netip.AddrPort
+	peerIPs         map[netip.Addr]struct{}
 	startMu         sync.Mutex
 	cursorMu        sync.Mutex
 	log             *slog.Logger
@@ -131,8 +134,11 @@ type Engine struct {
 	gBlock bool          // the open guard has the kill switch
 	// started: Start ran and the claim is held; host effects (the guard,
 	// the intercept routing of the access ends) exist only from then.
-	started bool
-	closed  bool
+	started   bool
+	closed    bool
+	listenTCP func(context.Context) (net.Listener, error)
+	tcpServer *dnsx.Server
+	tcp       tcpState
 }
 
 type connKey struct {
@@ -162,7 +168,7 @@ func New(c Config) (*Engine, error) {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	m := &Engine{clock: c.Clock, local: c.OnLocal, privatePrefixes: slices.Clone(c.PrivatePrefixes), log: c.Log, geo: c.Geo, sem: make(chan struct{}, c.MaxInflight), maxHosts: c.MaxHostRoutes, chg: make(chan struct{}), done: make(chan struct{}), guardF: c.OnGuard, claimF: c.OnClaim, names: c.OnQuery}
+	m := &Engine{listenTCP: c.OnListenTCP, clock: c.Clock, local: c.OnLocal, privatePrefixes: slices.Clone(c.PrivatePrefixes), log: c.Log, geo: c.Geo, sem: make(chan struct{}, c.MaxInflight), maxHosts: c.MaxHostRoutes, chg: make(chan struct{}), done: make(chan struct{}), guardF: c.OnGuard, claimF: c.OnClaim, names: c.OnQuery}
 	if err := m.SetPolicy(c.Policy); err != nil {
 		return nil, err
 	}
@@ -189,6 +195,11 @@ func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 	m.cursor, m.choice = opts.Cursor, opts.Choice
 	m.mu.Unlock()
 	m.resumeFake()
+	if m.listenTCP != nil {
+		if err := m.startTCP(sc); err != nil {
+			return err
+		}
+	}
 	var release func()
 	var err error
 	if m.claimF != nil {
@@ -198,7 +209,7 @@ func (m *Engine) Start(sc *lifecycle.Scope, opts StartOptions) error {
 	if err != nil {
 		m.gErr = err.Error()
 		m.mu.Unlock()
-		return fmt.Errorf("splitroute: claim routes: %w", err)
+		return errors.Join(fmt.Errorf("splitroute: claim routes: %w", err), m.stopTCP())
 	}
 	if m.closed {
 		m.mu.Unlock()
@@ -293,6 +304,7 @@ func (m *Engine) Close() error {
 	for _, a := range ends {
 		<-a.Done()
 	}
+	tcpErr := m.stopTCP()
 	m.gMu.Lock()
 	m.mu.Lock()
 	guard, release := m.guard, m.claimed
@@ -311,6 +323,7 @@ func (m *Engine) Close() error {
 		release()
 	}
 	m.gMu.Unlock()
+	m.closeErr = errors.Join(m.closeErr, tcpErr)
 	close(m.done)
 	return m.closeErr
 }
@@ -557,6 +570,14 @@ func (m *Engine) plan(a *Attachment) Plan {
 			p.Extra = append(p.Extra, netip.PrefixFrom(a, a.BitLen()))
 		}
 	}
+	if m.tcp.port != 0 && (s.DNS != DNSOff || m.viaLocked() != "") {
+		for _, a := range []netip.Addr{m.tcpSource(IPv4), m.tcpSource(IPv6)} {
+			prefix := netip.PrefixFrom(a, a.BitLen())
+			if !slices.Contains(p.Extra, prefix) {
+				p.Extra = append(p.Extra, prefix)
+			}
+		}
+	}
 	return p
 }
 
@@ -728,6 +749,24 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 		_ = a.ReportLoop()
 		return Drop
 	}
+	if f.Proto == pkt.ProtoTCP {
+		if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) {
+			echo := a.tcpReplyLocked(b, f)
+			m.mu.Unlock()
+			if echo && a.end.OnInject != nil {
+				a.end.OnInject(b)
+			}
+			return Drop
+		}
+		if f.Dst.Port() == 53 && (m.viaLocked() != "" || m.set.DNS != DNSOff && dst == m.set.DNSAddr()) {
+			redirect := a.tcpRedirectLocked(b, f, now)
+			m.mu.Unlock()
+			if redirect && a.end.OnInject != nil {
+				a.end.OnInject(b)
+			}
+			return Drop
+		}
+	}
 	if m.viaLocked() != "" {
 		// Using an exit: every DNS question (port 53, captured by the
 		// guard's policy routing) is answered here; IPv6 the exit does
@@ -762,7 +801,7 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 			return Drop
 		}
 		e := m.pool.get(dst, now)
-		if e == nil || !e.real.IsValid() {
+		if e == nil || !e.real.IsValid() || a.isPeerLocked(e.real) {
 			m.mu.Unlock()
 			return Drop // not a current mapping: never leaves as a fake address
 		}
@@ -777,6 +816,10 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 			v = &connVal{fake: dst, real: e.real, used: now}
 			m.conns[k], m.forward[original] = v, v
 			e.flows++
+		}
+		if a.isPeerLocked(v.real) {
+			m.mu.Unlock()
+			return Drop
 		}
 		v.used = now
 		pkt.RewriteAddr(b, true, v.real)
@@ -803,7 +846,7 @@ func (a *Attachment) Inbound(b []byte) {
 		return
 	}
 	m.mu.Lock()
-	if a != m.cur || a.ctx.Err() != nil {
+	if a != m.cur || a.ctx.Err() != nil || a.isPeerLocked(f.Src.Addr()) {
 		m.mu.Unlock()
 		return
 	}
@@ -827,6 +870,7 @@ func (a *Attachment) sweep() {
 		}
 		now := m.clock.Now()
 		m.mu.Lock()
+		m.tcp.expire(now)
 		n := len(m.hosts)
 		maps.DeleteFunc(m.hosts, func(_ netip.Addr, until time.Time) bool { return !now.Before(until) })
 		if len(m.hosts) != n {
@@ -866,8 +910,7 @@ func (a *Attachment) answerAsync(b []byte, epoch uint64) {
 		defer func() { <-a.m.sem }()
 		if response := a.answer(q, epoch); response.data != nil {
 			a.m.mu.Lock()
-			valid := a.currentLocked(epoch) && (response.generation == 0 ||
-				response.generation == a.m.gen && a.receipt(response.family))
+			valid := a.responseValidLocked(epoch, response)
 			a.m.mu.Unlock()
 			if valid {
 				a.end.OnInject(pkt.UDPPacket(dst, src, dnsx.LimitUDP(q, response.data)))
@@ -890,7 +933,7 @@ type dnsResponse struct {
 }
 
 func reply(x dnsx.Query, code dnsx.RCode, addrs []netip.Addr, ttl time.Duration) dnsResponse {
-	return dnsResponse{data: dnsx.ReplyUDP(x, code, addrs, ttl)}
+	return dnsResponse{data: dnsx.Reply(x, code, addrs, ttl)}
 }
 
 func routeReply(x dnsx.Query, addrs []netip.Addr, ttl time.Duration, generation uint64) dnsResponse {
@@ -948,8 +991,8 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 		addrs = slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
 			return !ip.IsValid() || (x.Type == dnsx.TypeA && !ip.Is4()) || (x.Type == dnsx.TypeAAAA && !ip.Is6())
 		})
-		addrs, gen := a.routeHosts(addrs, epoch)
-		return routeReply(x, addrs, realTTL, gen)
+		routed, gen := a.routeHosts(addrs, epoch)
+		return routeReply(x, routed, realTTL, gen)
 	}
 	return reply(x, dnsx.RCodeOK, addrs, realTTL)
 }
@@ -977,7 +1020,7 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 		return reply(x, dnsx.RCodeServFail, nil, 0)
 	}
 	fake, want := e.addr, p.want
-	fresh := e.real.IsValid() && now.Before(e.expires)
+	fresh := e.real.IsValid() && !a.isPeerLocked(e.real) && now.Before(e.expires)
 	if !fresh && e.resolving != nil {
 		pending := e.resolving
 		m.mu.Unlock()
@@ -987,7 +1030,7 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 			return dnsResponse{}
 		}
 		m.mu.Lock()
-		fresh = a.currentLocked(epoch) && m.pool == p && p.byName[x.Name] == e && e.real.IsValid() && m.clock.Now().Before(e.expires)
+		fresh = a.currentLocked(epoch) && m.pool == p && p.byName[x.Name] == e && e.real.IsValid() && !a.isPeerLocked(e.real) && m.clock.Now().Before(e.expires)
 		m.mu.Unlock()
 		if !fresh {
 			return reply(x, dnsx.RCodeServFail, nil, 0)
@@ -1160,10 +1203,16 @@ func (a *Attachment) answerExit(x dnsx.Query) dnsResponse {
 // clampTTL bounds an upstream ttl to [minTTL, maxTTL].
 func clampTTL(d time.Duration) time.Duration { return min(max(d, minTTL), maxTTL) }
 
+func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse) bool {
+	return a.currentLocked(epoch) && (response.generation == 0 ||
+		response.generation == a.m.gen && a.receipt(response.family))
+}
+
 func (a *Attachment) currentLocked(epoch uint64) bool {
 	return a.m.cur == a && a.m.epoch == epoch && a.ctx.Err() == nil && !a.looped.Load()
 }
 
 func (a *Attachment) isPeerLocked(addr netip.Addr) bool {
-	return slices.ContainsFunc(a.m.peers, func(p netip.AddrPort) bool { return p.Addr() == addr })
+	_, ok := a.m.peerIPs[addr.Unmap()]
+	return ok
 }
