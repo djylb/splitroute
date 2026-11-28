@@ -517,7 +517,10 @@ func (m *Engine) viaLocked() string {
 		return ""
 	case ChoiceUse:
 		return m.choice.Port
+	case ChoicePolicy:
+		return m.set.Exit
 	}
+	// Unreachable: Choice.validate rejects unknown modes.
 	return m.set.Exit
 }
 
@@ -656,6 +659,8 @@ func (m *Engine) basePlanLocked() Plan {
 		p.DNS = []netip.Addr{s.DNSAddr()}
 	}
 	switch s.DNS {
+	case DNSOff:
+		// No capture address and no extra route.
 	case DNSFakeIP:
 		p.Extra = append(p.Extra, s.Prefix())
 	case DNSReal:

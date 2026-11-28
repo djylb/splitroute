@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/djylb/geomatch"
@@ -29,8 +30,10 @@ func (a Action) String() string {
 		return "tunnel"
 	case Reject:
 		return "reject"
+	case Direct:
+		return "direct"
 	}
-	return "direct"
+	return "Action(" + strconv.Itoa(int(a)) + ")"
 }
 
 func parseAction(s string) (Action, error) {

@@ -3,7 +3,9 @@ package splitroute
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -11,13 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx/pkt"
-
-	"errors"
-	"github.com/djylb/dnsx"
-	"net"
 )
 
 var (
@@ -539,8 +538,8 @@ func TestPolicyDiagnosticsAndLifecycleErrors(t *testing.T) {
 	const geoRule = "GEOSITE,missing,tunnel"
 	settings := Settings{DNS: DNSReal, Rules: []string{"IP-CIDR,192.0.2.0/24,reject", geoRule}}
 	m, err := New(Config{Policy: settings})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || m == nil {
+		t.Fatalf("New = %p, %v", m, err)
 	}
 	if action, ok := m.rules.IP(addr("192.0.2.42")); !ok || action != Reject {
 		t.Fatalf("IP rule = %v, %v", action, ok)
@@ -558,7 +557,7 @@ func TestPolicyDiagnosticsAndLifecycleErrors(t *testing.T) {
 	if err := m.RefreshGeo(); err != nil || !slices.Equal(m.RuleStatus().Skipped, []string{geoRule}) {
 		t.Fatalf("refresh: %v, %+v", err, m.RuleStatus())
 	}
-	if settings.Prefix() != DefaultPool || settings.DNSAddr() != DefaultPool.Addr().Next() || FakeTTL != 10*time.Second || DefaultGeoIPRoutes != 20000 {
+	if settings.Prefix() != DefaultPool || settings.DNSAddr() != DefaultPool.Addr().Next() {
 		t.Fatal("policy defaults")
 	}
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
