@@ -2,8 +2,8 @@ github.com/djylb/dnsx v0.0.0-20261129043130-b57a44738b0a h1:FqpJBG6NKuNi7XqrPa2i
 github.com/djylb/dnsx v0.0.0-20261129043130-b57a44738b0a/go.mod h1:KitFOKHv9LfZBdaPialqYRhdeU1QeQGYiw0NR7WYpBs=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec h1:EW1+Vjha/LYcVilFZG01JQVm9LABVT16MpF4ZZiZDo0=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec/go.mod h1:C8lnT8mo42SNmVB1YL4hLW7PBJQ0Bbjn2YZ8a3TAY3c=
-github.com/djylb/lifecycle v0.0.0-20261129025253-384711f57b41 h1:FcjvCQ3KvIXECqWQxxkzCGBoRiMWshZ/Ij1L7atrj7Y=
-github.com/djylb/lifecycle v0.0.0-20261129025253-384711f57b41/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
+github.com/djylb/lifecycle v0.0.0-20261129045408-08f8f6aab300 h1:cuUdB2S+dkQ/5e4hdBKQVkiAgyVVd0U60F0HzKosDZ8=
+github.com/djylb/lifecycle v0.0.0-20261129045408-08f8f6aab300/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
 github.com/djylb/tunx v0.0.0-20261129043124-22488d31b803 h1:uKfiZyYoahW1Ah3Niqxr66ZsTB/LXjcbyzP3OxzEbv0=
