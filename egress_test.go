@@ -165,7 +165,7 @@ func TestExitFamilyWithdrawnDuringResolution(t *testing.T) {
 // answered from the exit side; IPv6 an IPv4-only exit cannot carry is
 // answered unreachable; the kill switch can be turned off; exit.off
 // removes the guard.
-func TestContractA10Exit(t *testing.T) {
+func TestExitRoutingAndDNS(t *testing.T) {
 	g := &fakeGuard{}
 	clk := timeshim.NewFake(time.Unix(1000, 0))
 	m, err := New(Config{Clock: clk, OnGuard: g.fn})
@@ -218,8 +218,14 @@ func TestContractA10Exit(t *testing.T) {
 		t.Fatal("DNS left for the channel")
 	}
 	src, _, payload, ok := pkt.UDPPayload(office.next(t))
-	if rc, as, ok2 := dnsAnswers(payload); !ok || !ok2 || src.Addr() != addr("192.168.1.1") || rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("2001:db8::7") {
-		t.Fatalf("exit-side answer from %v: %v %v", src, rc, as)
+	response, err := dnsx.ParseResponse(payload, dnsx.Question{Name: "example.com", Type: dnsx.TypeAAAA, ID: 7})
+	if !ok || err != nil || src.Addr() != addr("192.168.1.1") || response.RCode != dnsx.RCodeOK || len(response.Answers) != 1 {
+		t.Fatalf("exit-side answer from %v: %+v, %v", src, response, err)
+	}
+	record := response.Answers[0]
+	ip, valid := netip.AddrFromSlice(record.Data)
+	if !valid || ip != addr("2001:db8::7") || record.Name != "example.com." || record.Type != dnsx.TypeAAAA || record.TTL != time.Minute {
+		t.Fatalf("unexpected exit-side record: %+v", record)
 	}
 
 	// An IPv4-only exit: AAAA is empty and IPv6 is answered unreachable.

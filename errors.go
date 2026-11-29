@@ -11,8 +11,8 @@ var ErrInvalid = errors.New("splitroute: invalid configuration")
 
 // FieldError identifies an invalid configuration field.
 type FieldError struct {
-	Field string
 	Err   error
+	Field string
 }
 
 func (e *FieldError) Error() string        { return "splitroute: " + e.Field + ": " + e.Err.Error() }

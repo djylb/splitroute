@@ -157,12 +157,12 @@ func query(name string, typ dnsx.Type) []byte {
 }
 
 type harness struct {
-	unverified6 atomic.Bool // inject failed readback after a plan change
 	m           *Engine
 	a           *Attachment
 	inj         chan []byte
 	asked       chan string
 	routes      chan Plan
+	unverified6 atomic.Bool // inject failed readback after a plan change
 }
 
 func newHarness(t *testing.T, s Settings) *harness {
@@ -223,6 +223,16 @@ func newHarness(t *testing.T, s Settings) *harness {
 // ask sends a question and returns the parsed answer.
 func (h *harness) ask(t *testing.T, name string, typ dnsx.Type) (dnsx.RCode, []netip.Addr) {
 	t.Helper()
+	payload := h.askWire(t, name, typ)
+	rc, out, ok := dnsAnswers(payload)
+	if !ok {
+		t.Fatalf("not an answer: % x", payload)
+	}
+	return rc, out
+}
+
+func (h *harness) askWire(t *testing.T, name string, typ dnsx.Type) []byte {
+	t.Helper()
 	if v := h.a.Outbound(query(name, typ)); v != Drop {
 		t.Fatal("DNS question passed to the channel")
 	}
@@ -237,11 +247,7 @@ func (h *harness) ask(t *testing.T, name string, typ dnsx.Type) (dnsx.RCode, []n
 		t.Fatalf("answer from %v to %v", src, dst)
 	}
 	checkSums(t, b)
-	rc, out, ok := dnsAnswers(payload)
-	if !ok {
-		t.Fatalf("not an answer: % x", payload)
-	}
-	return rc, out
+	return payload
 }
 
 // checkSums verifies the IPv4 header and TCP/UDP checksums of pkt.
@@ -416,6 +422,14 @@ func TestTunnelNameRequiresAppliedFamily(t *testing.T) {
 
 // One access end is intercepted at a time: the others get an empty plan
 // until the first is released.
+func TestDNSProtocolQueryNotImplemented(t *testing.T) {
+	h := newHarness(t, Settings{DNS: DNSReal, Rules: []string{"MATCH,direct"}})
+	const axfr dnsx.Type = 252
+	if code, answers := h.ask(t, "direct.example", axfr); code != dnsx.RCodeNotImp || len(answers) != 0 {
+		t.Fatalf("AXFR: code %v, answers %v", code, answers)
+	}
+}
+
 func TestOneAccessEnd(t *testing.T) {
 	m, err := New(Config{Policy: Settings{Global: true}})
 	if err != nil {
@@ -455,9 +469,11 @@ func TestNamesAskedFirst(t *testing.T) {
 		x, _, _ := dnsx.ParseQuery(q)
 		switch x.Name {
 		case "web.private.test":
-			return dnsx.Reply(x, dnsx.RCodeOK, []netip.Addr{addr("127.100.0.7")}, time.Minute), true
+			return dnsx.Reply(x, dnsx.RCodeOK, []dnsx.Record{{
+				Name: "web.private.test.", Type: dnsx.TypeA, TTL: time.Minute, Data: addr("127.100.0.7").AsSlice(),
+			}}), true
 		case "gone.private.test":
-			return dnsx.Reply(x, dnsx.RCodeNXDomain, nil, 0), true
+			return dnsx.Reply(x, dnsx.RCodeNXDomain, nil), true
 		}
 		return nil, false
 	}

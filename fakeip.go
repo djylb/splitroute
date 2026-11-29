@@ -18,14 +18,14 @@ const fakeReuse = 10 * FakeTTL
 // fakeEntry is one name ↔ fake address mapping and the exit side's
 // address for it (invalid until resolved).
 type fakeEntry struct {
-	name      string
 	addr      netip.Addr
 	real      netip.Addr
 	expires   time.Time // the exit side's answer holds until then
 	used      time.Time // last DNS answer or packet
 	elem      *list.Element
-	flows     int
 	resolving chan struct{}
+	name      string
+	flows     int
 }
 
 // fakePool hands out the fake addresses of a pool: a name
@@ -34,7 +34,6 @@ type fakeEntry struct {
 // pool's size bounds the mappings held. Not safe for concurrent use (the
 // module's lock).
 type fakePool struct {
-	pool netip.Prefix
 	dns  netip.Addr // the DNS address: never handed out
 	next netip.Addr // the next never-used address; invalid when used up
 	// mark is how far the cursor is saved: a restart starts there,
@@ -45,6 +44,7 @@ type fakePool struct {
 	byName     map[string]*fakeEntry
 	byAddr     map[netip.Addr]*fakeEntry
 	lru        *list.List // front: most recently used
+	pool       netip.Prefix
 }
 
 func newFakePool(pool netip.Prefix) *fakePool {

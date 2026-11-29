@@ -11,12 +11,12 @@ import (
 // excluded from device routes and permitted by the egress guard. Generation
 // is zero for an unselected attachment, which must withdraw its plan routes.
 type Plan struct {
-	Generation     uint64
 	Include        []netip.Prefix
 	Exclude        []netip.Prefix
 	Extra          []netip.Prefix
 	DNS            []netip.Addr
 	TransportPeers []netip.AddrPort
+	Generation     uint64
 	Global         bool
 	LANTunnel      bool
 }

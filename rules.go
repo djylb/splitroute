@@ -61,10 +61,10 @@ const (
 
 // Rule is one parsed rule: TYPE,VALUE,ACTION (MATCH,ACTION).
 type Rule struct {
+	prefix netip.Prefix // IP-CIDR
 	Kind   string
 	Value  string
 	Action Action
-	prefix netip.Prefix // IP-CIDR
 }
 
 // ParseRule parses one rule and reports unsupported kinds as invalid.
@@ -160,11 +160,11 @@ type Rules struct {
 
 // RulesConfig configures rule compilation against a geodata snapshot.
 type RulesConfig struct {
-	Geo            *geomatch.GeoData
-	Rules          []string
-	GeoIPRoutesMax int
+	Geo   *geomatch.GeoData
+	Rules []string
 	// PrivatePrefixes overrides built-in GEOIP,PRIVATE when Geo is nil.
 	PrivatePrefixes []netip.Prefix
+	GeoIPRoutesMax  int
 }
 
 type nameRule struct {

@@ -71,13 +71,13 @@ type Config struct {
 	// OnClaim acquires exclusive ownership and removes stale routing and
 	// guard state for the same instance before returning a release function.
 	// On success release must be idempotent. On failure OnClaim owns cleanup.
-	OnClaim         func() (func(), error)
+	OnClaim func() (func(), error)
+	// OnListenTCP opens an unmarked dual-stack wildcard TCP listener on a free port.
+	OnListenTCP     func(context.Context) (net.Listener, error)
+	PrivatePrefixes []netip.Prefix
 	Policy          Settings
 	MaxInflight     int
 	MaxHostRoutes   int
-	PrivatePrefixes []netip.Prefix
-	// OnListenTCP opens an unmarked dual-stack wildcard TCP listener on a free port.
-	OnListenTCP func(context.Context) (net.Listener, error)
 }
 
 // StartOptions restore state before host routing is enabled.
@@ -95,65 +95,61 @@ const (
 // Engine owns route and DNS state for attached devices.
 type Engine struct {
 	clock           timeshim.Clock
-	local           ResolveFunc
-	maxHosts        int
+	closeErr        error
+	gErr            error
 	cursor          CursorStore
-	privatePrefixes []netip.Prefix
-	epoch           uint64
-	peers           []netip.AddrPort
+	guard           Guard
+	cur             *Attachment // the selected port
+	local           ResolveFunc
 	peerIPs         map[netip.Addr]struct{}
-	startMu         sync.Mutex
-	cursorMu        sync.Mutex
+	tcpServer       *dnsx.Server
+	listenTCP       func(context.Context) (net.Listener, error)
 	log             *slog.Logger
 	sem             chan struct{}
 	geo             *geomatch.GeoData
-	names           dnsx.Handler // nil: none
-
-	setMu sync.Mutex // one Set at a time: the last compiled wins
-
-	fake atomic.Bool // fake-ip on: inbound packets are looked at
-	hook atomic.Bool // dns or reject ranges on: outbound packets are looked at
-
-	mu       sync.Mutex
-	set      Settings
-	rules    *Rules
-	pool     *fakePool                // fake-ip; nil otherwise
-	hosts    map[netip.Addr]hostRoute // real-mode host routes
-	conns    map[connKey]*connVal     // fake-ip: flows to translated addresses
-	forward  map[connKey]*connVal     // original flow → its pinned translation
-	cur      *Attachment              // the selected port
-	ends     []*Attachment            // live ports, in attachment order
-	choice   Choice
-	guard    Guard
-	gErr     error
-	guardF   func(GuardOptions) (Guard, error)
-	claimF   func() (func(), error)
-	claimed  func() // releases the claim; nil: none held
-	sc       *lifecycle.Scope
-	gMu      sync.Mutex
-	gRetry   *timeshim.ChanTimer
-	gBackoff *backoff.Backoff
-	done     chan struct{}
-	closeErr error
-
-	base       Plan
-	baseOwner  *Attachment
-	routeFloor [2]uint64
-	gen        uint64        // plan generation
-	chg        chan struct{} // closed and replaced on each plan change
-	gBlock     bool          // the open guard has the kill switch
+	names           dnsx.Handler  // nil: none
+	chg             chan struct{} // closed and replaced on each plan change
+	baseOwner       *Attachment
+	guardF          func(GuardOptions) (Guard, error)
+	done            chan struct{}
+	claimF          func() (func(), error)
+	rules           *Rules
+	pool            *fakePool                // fake-ip; nil otherwise
+	hosts           map[netip.Addr]hostRoute // real-mode host routes
+	conns           map[connKey]*connVal     // fake-ip: flows to translated addresses
+	forward         map[connKey]*connVal     // original flow → its pinned translation
+	gBackoff        *backoff.Backoff
+	gRetry          *timeshim.ChanTimer
+	sc              *lifecycle.Scope
+	claimed         func() // releases the claim; nil: none held
+	set             Settings
+	peers           []netip.AddrPort
+	privatePrefixes []netip.Prefix
+	choice          Choice
+	ends            []*Attachment // live ports, in attachment order
+	base            Plan
+	tcp             tcpState
+	routeFloor      [2]uint64
+	epoch           uint64
+	maxHosts        int
+	gen             uint64 // plan generation
+	cursorMu        sync.Mutex
+	mu              sync.Mutex
+	gMu             sync.Mutex
+	setMu           sync.Mutex // one Set at a time: the last compiled wins
+	startMu         sync.Mutex
+	hook            atomic.Bool // dns or reject ranges on: outbound packets are looked at
+	fake            atomic.Bool // fake-ip on: inbound packets are looked at
+	closed          bool
 	// started: Start ran and the claim is held; host effects (the guard,
 	// routing through the attached devices) exist only from then.
-	started   bool
-	closed    bool
-	listenTCP func(context.Context) (net.Listener, error)
-	tcpServer *dnsx.Server
-	tcp       tcpState
+	started bool
+	gBlock  bool // the open guard has the kill switch
 }
 
 type connKey struct {
-	proto         uint8
 	local, remote netip.AddrPort // remote: the exit side's address
+	proto         uint8
 }
 
 type connVal struct {
@@ -765,17 +761,16 @@ func (a *Attachment) Err() error {
 
 // Attachment handles packets and route updates for one device.
 type Attachment struct {
-	m          *Engine
-	end        Port
-	injections chan packetInjection
-	receipts   [2]routeReadback // guarded by the engine state lock
-	sc         *lifecycle.Scope
 	ctx        context.Context // sc's: ends with release
-
-	attempted atomic.Uint64 // latest generation processed by the device watcher
-	ack       sync.Mutex
-	acked     chan struct{} // closed when applied advances
-	looped    atomic.Bool
+	m          *Engine
+	injections chan packetInjection
+	sc         *lifecycle.Scope
+	acked      chan struct{} // closed when applied advances
+	end        Port
+	receipts   [2]routeReadback // guarded by the engine state lock
+	attempted  atomic.Uint64    // latest generation processed by the device watcher
+	ack        sync.Mutex
+	looped     atomic.Bool
 }
 
 // Plan returns a copy of the current routing plan.
@@ -1135,13 +1130,30 @@ type dnsResponse struct {
 	family     Family
 }
 
-func reply(x dnsx.Query, code dnsx.RCode, addrs []netip.Addr, ttl time.Duration) dnsResponse {
-	return dnsResponse{data: dnsx.Reply(x, code, addrs, ttl)}
+func reply(x dnsx.Query, code dnsx.RCode, records []dnsx.Record) dnsResponse {
+	return dnsResponse{data: dnsx.Reply(x, code, records)}
 }
 
-func routeReply(x dnsx.Query, addrs []netip.Addr, ttl time.Duration, generation uint64) dnsResponse {
-	r := reply(x, dnsx.RCodeOK, addrs, ttl)
-	if len(addrs) > 0 {
+func addressRecords(x dnsx.Query, addrs []netip.Addr, ttl time.Duration) []dnsx.Record {
+	name := x.Name + "."
+	var records []dnsx.Record
+	for _, addr := range addrs {
+		addr = addr.Unmap()
+		if !matchesAddressType(x.Type, addr) {
+			continue
+		}
+		records = append(records, dnsx.Record{Name: name, Type: x.Type, TTL: ttl, Data: addr.AsSlice()})
+	}
+	return records
+}
+
+func matchesAddressType(typ dnsx.Type, addr netip.Addr) bool {
+	return typ == dnsx.TypeA && addr.Is4() || typ == dnsx.TypeAAAA && addr.Is6() && !addr.Is4In6()
+}
+
+func routeReply(x dnsx.Query, records []dnsx.Record, generation uint64) dnsResponse {
+	r := reply(x, dnsx.RCodeOK, records)
+	if len(records) > 0 {
 		r.generation, r.family = generation, family(x.Type == dnsx.TypeAAAA)
 	}
 	return r
@@ -1154,7 +1166,7 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 		return dnsResponse{}
 	}
 	if rc != 0 {
-		return reply(x, rc, nil, 0)
+		return reply(x, rc, nil)
 	}
 	m := a.m
 	m.mu.Lock()
@@ -1175,9 +1187,9 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 	}
 	switch {
 	case act == Reject:
-		return reply(x, dnsx.RCodeNXDomain, nil, 0)
+		return reply(x, dnsx.RCodeNXDomain, nil)
 	case x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA:
-		return reply(x, dnsx.RCodeOK, nil, 0)
+		return reply(x, dnsx.RCodeOK, nil)
 	case act == Tunnel && mode == DNSFakeIP:
 		return a.answerFake(x, epoch)
 	case exit:
@@ -1188,18 +1200,18 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 	}
 	addrs, rc := a.local(x.Name)
 	if rc != 0 {
-		return reply(x, rc, nil, 0)
+		return reply(x, rc, nil)
 	}
 	if act == Tunnel { // real mode: host routes into the device first
 		addrs = slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
-			return !ip.IsValid() || (x.Type == dnsx.TypeA && !ip.Is4()) || (x.Type == dnsx.TypeAAAA && !ip.Is6())
+			return !matchesAddressType(x.Type, ip)
 		})
 		routed, gen := a.routeHosts(addrs, epoch)
-		r := routeReply(x, routed, realTTL, gen)
+		r := routeReply(x, addressRecords(x, routed, realTTL), gen)
 		r.hosts = routed
 		return r
 	}
-	return reply(x, dnsx.RCodeOK, addrs, realTTL)
+	return reply(x, dnsx.RCodeOK, addressRecords(x, addrs, realTTL))
 }
 
 // answerFake answers a tunnel name with its fake address once the exit
@@ -1208,14 +1220,14 @@ func (a *Attachment) answer(q []byte, epoch uint64) dnsResponse {
 func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 	version := a.routeGeneration(IPv4)
 	if x.Type != dnsx.TypeA || version == 0 {
-		return reply(x, dnsx.RCodeOK, nil, 0)
+		return reply(x, dnsx.RCodeOK, nil)
 	}
 	m := a.m
 	now := m.clock.Now()
 	m.mu.Lock()
 	if m.pool == nil || !a.currentLocked(epoch) {
 		m.mu.Unlock()
-		return reply(x, dnsx.RCodeServFail, nil, 0)
+		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	p := m.pool
 	e := p.lookup(x.Name, now)
@@ -1226,7 +1238,7 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 			a.goTracked(func() { m.saveFake(p, want) })
 		}
 		m.log.Warn("splitroute: fake-IP allocation unavailable", "pool", p.pool)
-		return reply(x, dnsx.RCodeServFail, nil, 0)
+		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	fake, want := e.addr, p.want
 	fresh := e.real.IsValid() && !a.isPeerLocked(e.real) && now.Before(e.expires)
@@ -1242,7 +1254,7 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 		fresh = a.currentLocked(epoch) && m.pool == p && p.byName[x.Name] == e && e.real.IsValid() && !a.isPeerLocked(e.real) && m.clock.Now().Before(e.expires)
 		m.mu.Unlock()
 		if !fresh {
-			return reply(x, dnsx.RCodeServFail, nil, 0)
+			return reply(x, dnsx.RCodeServFail, nil)
 		}
 	} else {
 		if !fresh {
@@ -1259,14 +1271,14 @@ func (a *Attachment) answerFake(x dnsx.Query, epoch uint64) dnsResponse {
 			e.resolving = nil
 			m.mu.Unlock()
 			if err != nil {
-				return reply(x, rc, nil, 0)
+				return reply(x, rc, nil)
 			}
 		}
 	}
 	if a.routeGeneration(IPv4) != version {
-		return reply(x, dnsx.RCodeOK, nil, 0)
+		return reply(x, dnsx.RCodeOK, nil)
 	}
-	return routeReply(x, []netip.Addr{fake}, FakeTTL, version)
+	return routeReply(x, addressRecords(x, []netip.Addr{fake}, FakeTTL), version)
 }
 
 // exit resolves name on the exit side and records its first IPv4
@@ -1400,30 +1412,24 @@ func (a *Attachment) routeGeneration(f Family) uint64 {
 func (a *Attachment) answerExit(x dnsx.Query) dnsResponse {
 	version := a.routeGeneration(family(x.Type == dnsx.TypeAAAA))
 	if x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA || version == 0 {
-		return reply(x, dnsx.RCodeOK, nil, 0)
+		return reply(x, dnsx.RCodeOK, nil)
 	}
 	ctx, cancel := timeshim.WithTimeout(a.ctx, a.m.clock, resolveTimeout)
 	defer cancel()
 	if a.end.OnResolve == nil {
-		return reply(x, dnsx.RCodeServFail, nil, 0)
+		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	addrs, ttl, err := a.end.OnResolve(ctx, x.Name)
 	if err = errors.Join(err, ctx.Err()); err != nil {
 		if errors.Is(err, ErrRefused) {
-			return reply(x, dnsx.RCodeRefused, nil, 0)
+			return reply(x, dnsx.RCodeRefused, nil)
 		}
-		return reply(x, dnsx.RCodeServFail, nil, 0)
+		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	if a.routeGeneration(family(x.Type == dnsx.TypeAAAA)) != version {
-		return reply(x, dnsx.RCodeOK, nil, 0)
+		return reply(x, dnsx.RCodeOK, nil)
 	}
-	var out []netip.Addr
-	for _, ad := range addrs {
-		if ad = ad.Unmap(); ad.IsValid() && ad.Is4() == (x.Type == dnsx.TypeA) {
-			out = append(out, ad)
-		}
-	}
-	return routeReply(x, out, clampTTL(ttl), version)
+	return routeReply(x, addressRecords(x, addrs, clampTTL(ttl)), version)
 }
 
 // clampTTL bounds an upstream ttl to [minTTL, maxTTL].

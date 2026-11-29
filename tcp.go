@@ -18,16 +18,16 @@ import (
 type tcpState struct {
 	forward map[pkt.Flow]*tcpFlow
 	reverse map[netip.AddrPort]*tcpFlow
-	port    uint16
 	free    [2][]uint16
 	next    [2]uint32
+	port    uint16
 }
 
 type tcpFlow struct {
 	used     time.Time
+	owner    *Attachment
 	original pkt.Flow
 	peer     netip.AddrPort
-	owner    *Attachment
 	epoch    uint64
 }
 

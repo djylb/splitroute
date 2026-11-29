@@ -78,10 +78,10 @@ type ExitEnd struct {
 // Exits reports the selected egress and its effective protection.
 type Exits struct {
 	Guard      error
-	Items      []ExitEnd
 	Use        string
 	From       ExitSource
 	State      ExitState
+	Items      []ExitEnd
 	KillSwitch bool
 }
 

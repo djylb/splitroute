@@ -39,28 +39,28 @@ var DefaultPool = netip.MustParsePrefix("198.18.0.0/16")
 
 // Settings configure the routing policy and DNS mode.
 type Settings struct {
-	Include []netip.Prefix
-	Exclude []netip.Prefix
-	Rules   []string
-	// Exit names the port that should carry all traffic, including DNS.
-	// Empty leaves egress selection to the routing policy. Choice can override it.
-	Exit string
-	// Pool is the IPv4 range used for DNS and fake addresses. Its first
-	// usable address serves DNS. Fake addresses use the remaining usable addresses.
-	Pool netip.Prefix
 	// TCPSource6 overrides the synthetic peer address used for redirected IPv6
 	// TCP DNS. The default is fd73:7264:6e73::1. Choose a dedicated address
 	// outside the deployment's other routes and address assignments.
 	TCPSource6 netip.Addr
-	Global     bool
-	DNS        DNSMode
+	// Pool is the IPv4 range used for DNS and fake addresses. Its first
+	// usable address serves DNS. Fake addresses use the remaining usable addresses.
+	Pool netip.Prefix
+	// Exit names the port that should carry all traffic, including DNS.
+	// Empty leaves egress selection to the routing policy. Choice can override it.
+	Exit    string
+	Include []netip.Prefix
+	Exclude []netip.Prefix
+	Rules   []string
+	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
+	// A negative value removes the limit.
+	GeoIPRoutesMax int
+	Global         bool
+	DNS            DNSMode
 	// NoKillSwitch allows fallback to system routing when the exit is lost.
 	NoKillSwitch bool
 	// LANTunnel also intercepts LAN traffic where the routing plan covers it.
 	LANTunnel bool
-	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
-	// A negative value removes the limit.
-	GeoIPRoutesMax int
 }
 
 // Active reports anything to intercept.
