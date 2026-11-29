@@ -1,13 +1,13 @@
-github.com/djylb/dnsx v0.0.0-20261129133442-ecf057d8a756 h1:b8grkXwfHEDceAjG9wuYsdMSsJ2k52M++/oUCPAM4YU=
-github.com/djylb/dnsx v0.0.0-20261129133442-ecf057d8a756/go.mod h1:uHFmcB4x9qJmbXx4k6XQb46/vb06vn0MSsT36v30jyA=
+github.com/djylb/dnsx v0.0.0-20261129140223-d8cd9cd44c75 h1:ZU467AXiM6mRM+/CoBGSWdF9wMHwhwDl7t3nnyseJzk=
+github.com/djylb/dnsx v0.0.0-20261129140223-d8cd9cd44c75/go.mod h1:20K+7hRCO0zQB27K0Os1HlJp3J2bBnzfcT9/NDx7ho0=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec h1:EW1+Vjha/LYcVilFZG01JQVm9LABVT16MpF4ZZiZDo0=
 github.com/djylb/geomatch v0.0.0-20261127122209-9a87e3b26cec/go.mod h1:C8lnT8mo42SNmVB1YL4hLW7PBJQ0Bbjn2YZ8a3TAY3c=
 github.com/djylb/lifecycle v0.0.0-20261129135747-b5e08c334767 h1:Rud4z+h5ovzk6RLIjS7Jox32wccXsNto/N6VsRPl8IY=
 github.com/djylb/lifecycle v0.0.0-20261129135747-b5e08c334767/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
-github.com/djylb/tunx v0.0.0-20261129133433-a8c9c8f2529f h1:e413KtqiUJj5yRenHkeUX3+U8acLlK5DX2HcK1X16+o=
-github.com/djylb/tunx v0.0.0-20261129133433-a8c9c8f2529f/go.mod h1:mzjWLPmmx7DO+PlHCO7nyTU3JwTKb1yq3Jj0Lu8d4KU=
+github.com/djylb/tunx v0.0.0-20261129145000-3abdef593a82 h1:OypvgKHrzwMLjUH/N7cisGUHXn8sKsMfaSdCwFZ0dXA=
+github.com/djylb/tunx v0.0.0-20261129145000-3abdef593a82/go.mod h1:TnPccwxICbLU6TPu8z9w+4us6LGeVuOYHzbo3AhEkMY=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
