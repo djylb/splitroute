@@ -390,7 +390,7 @@ func TestContractGuardFailureVisible(t *testing.T) {
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	clk := timeshim.NewFake(time.Unix(1000, 0))
-	g := &fakeGuard{fail: 1}
+	g := &fakeGuard{fail: 2}
 	m, err := New(Config{Clock: clk, OnGuard: g.fn})
 	if err != nil {
 		t.Fatal(err)
@@ -408,10 +408,18 @@ func TestContractGuardFailureVisible(t *testing.T) {
 	if x := m.Exits(); x.State != ExitUnguarded || x.Guard == nil {
 		t.Fatalf("failed install shown as %+v", x)
 	}
-	if err := clk.WaitPending(t.Context(), 2); err != nil {
-		t.Fatal(err)
+	advanceRetry := func(d time.Duration) {
+		t.Helper()
+		deadline := clk.Now().Add(d)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if err := clk.WaitDeadline(ctx, deadline); err != nil {
+			t.Fatalf("retry after %s: deadlines %v", d, clk.Deadlines())
+		}
+		clk.AdvanceTo(deadline)
 	}
-	clk.Advance(guardRetryMax)
+	advanceRetry(time.Second)
+	advanceRetry(2 * time.Second)
 	waitUntil(t, func() bool { return m.Exits().State == ExitUp })
 	g.mu.Lock()
 	g.fail = 1
@@ -425,10 +433,7 @@ func TestContractGuardFailureVisible(t *testing.T) {
 	if x := m.Exits(); x.State != ExitUnguarded || !x.KillSwitch || x.Guard == nil {
 		t.Fatalf("failed change shown as %+v", x)
 	}
-	if err := clk.WaitPending(t.Context(), 2); err != nil {
-		t.Fatal(err)
-	}
-	clk.Advance(guardRetryMax)
+	advanceRetry(time.Second)
 	waitUntil(t, func() bool { _, b := g.state(); return !b && m.Exits().State == ExitUp })
 }
 

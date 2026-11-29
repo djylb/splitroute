@@ -17,6 +17,7 @@ import (
 	"github.com/djylb/dnsx"
 	"github.com/djylb/geomatch"
 	"github.com/djylb/lifecycle"
+	"github.com/djylb/lifecycle/backoff"
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx/pkt"
 )
@@ -131,7 +132,7 @@ type Engine struct {
 	sc       *lifecycle.Scope
 	gMu      sync.Mutex
 	gRetry   *timeshim.ChanTimer
-	gDelay   time.Duration
+	gBackoff *backoff.Backoff
 	done     chan struct{}
 	closeErr error
 
@@ -200,7 +201,7 @@ func New(c Config) (*Engine, error) {
 	if c.Log == nil {
 		c.Log = slog.New(slog.DiscardHandler)
 	}
-	m := &Engine{listenTCP: c.OnListenTCP, clock: c.Clock, local: c.OnLocal, privatePrefixes: slices.Clone(c.PrivatePrefixes), log: c.Log, geo: c.Geo, sem: make(chan struct{}, c.MaxInflight), maxHosts: c.MaxHostRoutes, chg: make(chan struct{}), done: make(chan struct{}), guardF: c.OnGuard, claimF: c.OnClaim, names: c.OnQuery}
+	m := &Engine{listenTCP: c.OnListenTCP, clock: c.Clock, local: c.OnLocal, privatePrefixes: slices.Clone(c.PrivatePrefixes), log: c.Log, geo: c.Geo, sem: make(chan struct{}, c.MaxInflight), maxHosts: c.MaxHostRoutes, chg: make(chan struct{}), done: make(chan struct{}), guardF: c.OnGuard, claimF: c.OnClaim, names: c.OnQuery, gBackoff: backoff.New(backoff.Config{Initial: guardRetryInitial, Max: guardRetryMax}, nil)}
 	if err := m.applyLocked(c.Policy, nil); err != nil {
 		return nil, err
 	}
@@ -568,14 +569,13 @@ func (m *Engine) syncGuard() {
 	m.guard, m.gBlock = g, gBlock
 	if err == nil {
 		m.gErr = nil
-		m.gDelay = 0
+		m.gBackoff.Reset()
 		return
 	}
 	m.gErr = err
 	m.log.Error("splitroute: exit guard not as configured: DNS capture or the kill switch may not be enforced; retrying", "err", err, "guard_open", g != nil, "kill_switch", gBlock)
 	if m.gRetry == nil && m.sc != nil {
-		m.gDelay = min(max(m.gDelay*2, guardRetryInitial), guardRetryMax)
-		t := timeshim.NewTimer(m.clock, m.gDelay)
+		t := timeshim.NewTimer(m.clock, m.gBackoff.Next())
 		m.gRetry = t
 		if m.sc.Go("splitroute.guard.retry", func(ctx context.Context) error {
 			select {
