@@ -175,6 +175,7 @@ type RuleStatus struct {
 	Skipped                   []string
 	GeoIPRoutes, GeoIPDropped int
 	NeedsGeoIP, NeedsGeoSite  bool
+	NeedsASN                  bool // IP-ASN rules are present
 }
 
 // RuleStatus reports what the current policy compiled.

@@ -56,6 +56,7 @@ const (
 	kGeosite = "GEOSITE"
 	kCIDR    = "IP-CIDR"
 	kGeoIP   = "GEOIP"
+	kASN     = "IP-ASN"
 	kMatch   = "MATCH"
 )
 
@@ -101,6 +102,15 @@ func parseRule(s string) (Rule, error) {
 		}
 	case kGeosite, kGeoIP:
 		r.Value = strings.ToLower(r.Value)
+	case kASN:
+		asn, neg, err := parseASNValue(r.Value)
+		if err != nil {
+			return Rule{}, err
+		}
+		r.Value = strconv.FormatUint(uint64(asn), 10)
+		if neg {
+			r.Value = "!" + r.Value
+		}
 	case kCIDR:
 		p, err := netip.ParsePrefix(r.Value)
 		if err != nil {
@@ -108,9 +118,24 @@ func parseRule(s string) (Rule, error) {
 		}
 		r.prefix = p.Masked()
 	default:
-		return Rule{}, fmt.Errorf("rule type %q: not supported (DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, GEOSITE, IP-CIDR, GEOIP, MATCH)", r.Kind)
+		return Rule{}, fmt.Errorf("rule type %q: not supported (DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, GEOSITE, IP-CIDR, GEOIP, IP-ASN, MATCH)", r.Kind)
 	}
 	return r, nil
+}
+
+// parseASNValue parses the value of an IP-ASN rule: an AS number with or
+// without an AS prefix, which ! negates.
+func parseASNValue(v string) (asn uint32, negate bool, err error) {
+	s, negate := strings.CutPrefix(strings.TrimSpace(v), "!")
+	s = strings.TrimSpace(s)
+	if len(s) > 2 && strings.EqualFold(s[:2], "AS") {
+		s = s[2:]
+	}
+	n, perr := strconv.ParseUint(s, 10, 32)
+	if perr != nil || n == 0 {
+		return 0, false, fmt.Errorf("IP-ASN value %q: not an AS number", v)
+	}
+	return uint32(n), negate, nil
 }
 
 // named reports a rule decided by a name (needs dns).
@@ -133,6 +158,8 @@ func (r Rule) geo() string {
 	return ""
 }
 
+var errNegatedASN = errors.New("negated IP-ASN is not a set of routes")
+
 // DefaultGeoIPRoutes is the default limit on routes expanded from GEOIP rules.
 const DefaultGeoIPRoutes = 20000
 
@@ -141,8 +168,9 @@ const DefaultGeoIPRoutes = 20000
 // a GEOIP rule expands to from the geodata, goes into the device (tunnel,
 // reject) or stays on the host's routes (direct), unless an earlier IP
 // rule's range already covers it (first hit = the kernel's longest
-// prefix with shadowed ranges left out). The GEOIP ranges count against a
-// cap; those past it are left out (GeoIPDropped). MATCH is the action of
+// prefix with shadowed ranges left out). An IP-ASN rule expands like GEOIP
+// from the ASN file (negated entries are skipped). The GEOIP and IP-ASN
+// ranges count against a cap; those past it are left out (GeoIPDropped). MATCH is the action of
 // names no rule hits. Rules whose geodata is missing are skipped and
 // reported by Status.
 type Rules struct {
@@ -155,7 +183,7 @@ type Rules struct {
 	skipped                   []string
 	geoIPRoutes, geoIPDropped int
 	named                     bool
-	geoIP, geoSite            bool // GEOIP (but PRIVATE) or GEOSITE rules are present
+	geoIP, geoSite, asn       bool // GEOIP (but PRIVATE), GEOSITE or IP-ASN rules are present
 }
 
 // RulesConfig configures rule compilation against a geodata snapshot.
@@ -249,6 +277,34 @@ func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
 					rs.geoIPRoutes++
 				}
 			}
+		case r.Kind == kASN:
+			rs.asn = true
+			var prefixes []netip.Prefix
+			err := errNegatedASN
+			if n, neg, _ := parseASNValue(r.Value); !neg {
+				var tab *geomatch.ASNTable
+				if tab, err = geo.ASN(); err == nil {
+					if prefixes = tab.Prefixes(n); len(prefixes) == 0 {
+						err = fmt.Errorf("AS%d: no addresses", n)
+					}
+				}
+			}
+			if err != nil && skipped != nil && !skipped[s] {
+				return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
+			}
+			if err != nil {
+				rs.skipped = append(rs.skipped, s) // no ASN file, no addresses, or a negated entry (not a set of routes)
+				continue
+			}
+			for _, p := range prefixes {
+				if geoMax > 0 && rs.geoIPRoutes >= geoMax {
+					rs.geoIPDropped++
+					continue
+				}
+				if addIP(p.Masked(), r.Action) {
+					rs.geoIPRoutes++
+				}
+			}
 		default:
 			rs.geoSite = rs.geoSite || r.Kind == kGeosite
 			text := r.geo()
@@ -313,7 +369,7 @@ func (rs *Rules) Prefixes(action Action) []netip.Prefix {
 func (rs *Rules) Status() RuleStatus {
 	return RuleStatus{
 		Skipped: slices.Clone(rs.skipped), GeoIPRoutes: rs.geoIPRoutes, GeoIPDropped: rs.geoIPDropped,
-		NeedsGeoIP: rs.geoIP, NeedsGeoSite: rs.geoSite,
+		NeedsGeoIP: rs.geoIP, NeedsGeoSite: rs.geoSite, NeedsASN: rs.asn,
 	}
 }
 
