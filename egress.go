@@ -28,6 +28,7 @@ type Choice struct {
 // ChoiceMode selects how a Choice uses the configured egress.
 type ChoiceMode uint8
 
+// Egress selection modes.
 const (
 	ChoicePolicy ChoiceMode = iota
 	ChoiceOff
@@ -45,14 +46,15 @@ func (c Choice) validate() error {
 			return nil
 		}
 	default:
-		return &FieldError{Field: "Choice.Mode", Err: errors.New("unknown selection mode")}
+		return &FieldError{Field: "Choice.Mode", Err: errChoiceMode}
 	}
-	return &FieldError{Field: "Choice.Port", Err: errors.New("a port is required only in ChoiceUse mode")}
+	return &FieldError{Field: "Choice.Port", Err: errChoicePort}
 }
 
 // ExitState describes the effective state of the selected egress.
 type ExitState string
 
+// Effective egress states.
 const (
 	ExitOff       ExitState = "off"
 	ExitUp        ExitState = "up"
@@ -63,6 +65,7 @@ const (
 // ExitSource identifies where the egress selection came from.
 type ExitSource string
 
+// Sources of egress selection.
 const (
 	ExitPolicy ExitSource = "config"
 	ExitChoice ExitSource = "choice"
@@ -107,7 +110,7 @@ func (m *Engine) SetEgress(opts EgressOptions) (Exits, error) {
 			m.mu.Unlock()
 			return Exits{}, ErrNoGuard
 		}
-		if !slices.ContainsFunc(m.ends, func(a *Attachment) bool { return a.end.Name == c.Port && a.ctx.Err() == nil }) {
+		if !slices.ContainsFunc(m.ends, func(a *Attachment) bool { return a.end.Name == c.Port && a.sc.Context().Err() == nil }) {
 			m.mu.Unlock()
 			return Exits{}, fmt.Errorf("%w: %q", ErrNoPort, c.Port)
 		}
@@ -152,6 +155,11 @@ func (m *Engine) exitsLocked() Exits {
 	if via == "" {
 		return out
 	}
+	m.setExitStateLocked(&out, up)
+	return out
+}
+
+func (m *Engine) setExitStateLocked(out *Exits, up bool) {
 	out.From = ExitPolicy
 	if m.choice.Mode == ChoiceUse {
 		out.From = ExitChoice
@@ -167,7 +175,6 @@ func (m *Engine) exitsLocked() Exits {
 	case up:
 		out.State = ExitUp
 	}
-	return out
 }
 
 // RuleStatus is diagnostic information about effective geodata rules.
@@ -189,15 +196,10 @@ func (m *Engine) RuleStatus() RuleStatus {
 // new generation. The installer must reconcile peers before acknowledging
 // that generation and bind the transport sockets to their physical uplink.
 func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
-	peers = slices.Clone(peers)
-	for i, p := range peers {
-		a := p.Addr().Unmap()
-		if !a.IsValid() || a.IsUnspecified() || a.Zone() != "" || p.Port() == 0 {
-			return &FieldError{Field: fmt.Sprintf("TransportPeers[%d]", i), Err: errors.New("invalid transport endpoint")}
-		}
-		peers[i] = netip.AddrPortFrom(a, p.Port())
+	peers, err := normalizePeers(peers)
+	if err != nil {
+		return err
 	}
-	slices.SortFunc(peers, netip.AddrPort.Compare)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -212,10 +214,23 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 			m.peerIPs[ip] = struct{}{}
 			delete(m.hosts, ip)
 		}
-		m.hook.Store(len(peers) > 0 || m.viaLocked() != "" || m.set.DNS != DNSOff || len(m.rules.reject) > 0)
+		m.hook.Store(m.needsPacketHookLocked(m.viaLocked()))
 		m.changeBaseLocked()
 	}
 	return nil
+}
+
+func normalizePeers(peers []netip.AddrPort) ([]netip.AddrPort, error) {
+	peers = slices.Clone(peers)
+	for i, p := range peers {
+		a := p.Addr().Unmap()
+		if !a.IsValid() || a.IsUnspecified() || a.Zone() != "" || p.Port() == 0 {
+			return nil, &FieldError{Field: fmt.Sprintf("TransportPeers[%d]", i), Err: errTransportEndpoint}
+		}
+		peers[i] = netip.AddrPortFrom(a, p.Port())
+	}
+	slices.SortFunc(peers, netip.AddrPort.Compare)
+	return peers, nil
 }
 
 // ReportLoop withdraws interception synchronously and retains the guard.

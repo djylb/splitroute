@@ -1,6 +1,6 @@
 //go:build darwin || windows
 
-package splitroute
+package splitroute_test
 
 import (
 	"context"
@@ -16,22 +16,24 @@ import (
 )
 
 func TestNativeTransportAdmission(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("SPLITROUTE_PRIVILEGED_CI") != "1" {
 		t.Skip("requires an elevated test host")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	pid := uint32(os.Getpid())
-	cfg := tunx.RouteConfig{Table: 0x445800 + pid%1024*2, BlockTable: 0x445801 + pid%1024*2,
-		PriorityBase: 42000 + pid%1024*16, Mark: tunx.Mark{Value: 1 << 28, Mask: 1 << 28}}
+	const instanceMask = 1023
+	instance := uint32(os.Getpid() & instanceMask)
+	cfg := tunx.RouteConfig{Table: 0x445800 + instance*2, BlockTable: 0x445801 + instance*2,
+		PriorityBase: 42000 + instance*16, Mark: tunx.Mark{Value: 1 << 28, Mask: 1 << 28}}
 	release, _, err := routedrv.Claim(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	peer := netip.MustParseAddrPort("192.0.2.10:443")
-	if err := routedrv.SetTransportPeers(cfg, []netip.AddrPort{peer}); err != nil {
-		t.Fatal(err)
+	if opErr := routedrv.SetTransportPeers(cfg, []netip.AddrPort{peer}); opErr != nil {
+		t.Fatal(opErr)
 	}
 	uplink, err := routedrv.TransportInterface(cfg, peer.Addr())
 	if err != nil || uplink == 0 {

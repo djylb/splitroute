@@ -71,27 +71,37 @@ func (p *fakePool) lookup(name string, now time.Time) *fakeEntry {
 		// The last address of the range is its broadcast address.
 		a, p.next = p.next, p.next.Next()
 	default:
-		b := p.lru.Back()
-		for b != nil && (b.Value.(*fakeEntry).flows > 0 || b.Value.(*fakeEntry).resolving != nil) {
-			b = b.Prev()
-		}
-		if b == nil {
+		a = p.reuseAddress(now)
+		if !a.IsValid() {
 			return nil
 		}
-		old := b.Value.(*fakeEntry)
-		if now.Sub(old.used) < fakeReuse {
-			return nil
-		}
-		p.lru.Remove(b)
-		delete(p.byName, old.name)
-		delete(p.byAddr, old.addr)
-		a = old.addr
 	}
 	p.reserve()
 	e := &fakeEntry{name: name, addr: a, used: now}
 	e.elem = p.lru.PushFront(e)
 	p.byName[name], p.byAddr[a] = e, e
 	return e
+}
+
+// reuseAddress evicts the least recently used idle mapping, if any.
+func (p *fakePool) reuseAddress(now time.Time) netip.Addr {
+	for b := p.lru.Back(); b != nil; b = b.Prev() {
+		old, ok := b.Value.(*fakeEntry)
+		if !ok {
+			panic("splitroute: unexpected fake-IP LRU entry")
+		}
+		if old.flows > 0 || old.resolving != nil {
+			continue
+		}
+		if now.Sub(old.used) < fakeReuse {
+			break
+		}
+		p.lru.Remove(b)
+		delete(p.byName, old.name)
+		delete(p.byAddr, old.addr)
+		return old.addr
+	}
+	return netip.Addr{}
 }
 
 // get is the mapping of a fake address; nil when none.
@@ -130,7 +140,8 @@ func (p *fakePool) reserve() {
 	if !p.mark.IsValid() || p.want.IsValid() || !p.next.IsValid() {
 		return
 	}
-	if p.ahead(p.next, fakeReserve/2).Less(p.mark) {
+	const reserveThreshold = fakeReserve / 2
+	if p.ahead(p.next, reserveThreshold).Less(p.mark) {
 		return // more than half of the reserve left
 	}
 	if w := p.ahead(p.mark, fakeReserve); w != p.mark {

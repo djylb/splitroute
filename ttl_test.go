@@ -1,6 +1,7 @@
-package splitroute
+package splitroute_test
 
 import (
+	"github.com/djylb/splitroute"
 	"net/netip"
 	"strings"
 	"testing"
@@ -10,27 +11,29 @@ import (
 )
 
 func TestClampTTL(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[time.Duration]time.Duration{
-		0: minTTL, time.Second: minTTL, 30 * time.Second: 30 * time.Second,
-		maxTTL: maxTTL, 24 * time.Hour: maxTTL,
+		0: splitroute.MinTTLForTest, time.Second: splitroute.MinTTLForTest, 30 * time.Second: 30 * time.Second,
+		splitroute.MaxTTLForTest: splitroute.MaxTTLForTest, 24 * time.Hour: splitroute.MaxTTLForTest,
 	} {
-		if got := clampTTL(in); got != want {
+		if got := splitroute.ClampTTLForTest(in); got != want {
 			t.Errorf("clampTTL(%v) = %v, want %v", in, got, want)
 		}
 	}
 }
 
 func TestDNSRecordTTL(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSFakeIP, Rules: []string{"DOMAIN-SUFFIX,corp.lan,tunnel", "MATCH,direct"}})
+	t.Parallel()
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSFakeIP, Rules: []string{corpTunnelRule, matchDirectRule}}, nil)
 	for _, tc := range []struct {
 		name string
 		ip   string
 		ttl  time.Duration
 		typ  dnsx.Type
 	}{
-		{name: "DB.corp.lan", ip: "198.18.0.2", ttl: FakeTTL, typ: dnsx.TypeA},
-		{name: "direct.example", ip: "192.0.2.1", ttl: realTTL, typ: dnsx.TypeA},
-		{name: "direct.example", ip: "2001:db8::1", ttl: realTTL, typ: dnsx.TypeAAAA},
+		{name: "DB.corp.lan", ip: "198.18.0.2", ttl: splitroute.FakeTTL, typ: dnsx.TypeA},
+		{name: directName, ip: "192.0.2.1", ttl: splitroute.RealTTLForTest, typ: dnsx.TypeA},
+		{name: directName, ip: "2001:db8::1", ttl: splitroute.RealTTLForTest, typ: dnsx.TypeAAAA},
 	} {
 		payload := h.askWire(t, tc.name, tc.typ)
 		response, err := dnsx.ParseResponse(payload, dnsx.Question{Name: tc.name, Type: tc.typ, ID: 7})

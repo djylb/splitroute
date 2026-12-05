@@ -12,7 +12,7 @@ import (
 
 func ExampleCompile() {
 	rules, err := splitroute.Compile(splitroute.RulesConfig{
-		Rules: []string{"DOMAIN-SUFFIX,office.test,tunnel", "IP-CIDR,192.0.2.0/24,reject", "MATCH,direct"},
+		Rules: []string{"DOMAIN-SUFFIX,office.test,tunnel", "IP-CIDR,192.0.2.0/24,reject", matchDirectRule},
 	})
 	if err != nil {
 		panic(err)
@@ -31,10 +31,10 @@ func ExampleEngine() {
 	if err != nil {
 		panic(err)
 	}
-	if err := engine.Start(scope, splitroute.StartOptions{}); err != nil {
-		panic(err)
+	if opErr := engine.Start(scope, splitroute.StartOptions{}); opErr != nil {
+		panic(opErr)
 	}
-	port, err := engine.Attach(scope, splitroute.Port{Name: "device"})
+	port, err := engine.Attach(scope, splitroute.Port{Name: devicePort})
 	if err != nil {
 		panic(err)
 	}
@@ -58,10 +58,10 @@ func ExampleAttachment_Watch() {
 	if err != nil {
 		panic(err)
 	}
-	if err := engine.Start(scope, splitroute.StartOptions{}); err != nil {
-		panic(err)
+	if opErr := engine.Start(scope, splitroute.StartOptions{}); opErr != nil {
+		panic(opErr)
 	}
-	port, err := engine.Attach(scope, splitroute.Port{Name: "device"})
+	port, err := engine.Attach(scope, splitroute.Port{Name: devicePort})
 	if err != nil {
 		panic(err)
 	}
@@ -90,40 +90,41 @@ func ExampleAttachment_Watch() {
 	// Output: true
 }
 
-type exampleGuard struct{}
+type exampleGuard struct{ block bool }
 
-func (exampleGuard) SetBlock(opts splitroute.GuardOptions) error {
-	fmt.Println("block", opts.Block)
+func (g *exampleGuard) SetBlock(opts splitroute.GuardOptions) error {
+	g.block = opts.Block
 	return nil
 }
 
-func (exampleGuard) Close() error { return nil }
+func (*exampleGuard) Close() error { return nil }
 
 func ExampleEngine_SetEgress() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { scope.Close(nil); <-scope.Finished() }()
+	guard := &exampleGuard{}
 	engine, err := splitroute.New(splitroute.Config{OnGuard: func(opts splitroute.GuardOptions) (splitroute.Guard, error) {
-		g := exampleGuard{}
-		return g, g.SetBlock(opts)
+		return guard, guard.SetBlock(opts)
 	}})
 	if err != nil {
 		panic(err)
 	}
-	if err := engine.Start(scope, splitroute.StartOptions{}); err != nil {
-		panic(err)
+	if opErr := engine.Start(scope, splitroute.StartOptions{}); opErr != nil {
+		panic(opErr)
 	}
-	port, err := engine.Attach(scope, splitroute.Port{Name: "office"})
+	port, err := engine.Attach(scope, splitroute.Port{Name: officePort})
 	if err != nil {
 		panic(err)
 	}
-	choice := splitroute.Choice{Mode: splitroute.ChoiceUse, Port: "office"}
+	choice := splitroute.Choice{Mode: splitroute.ChoiceUse, Port: officePort}
 	if _, err := engine.SetEgress(splitroute.EgressOptions{Choice: choice}); err != nil {
 		panic(err)
 	}
 	// A real device reports this only after installation and readback.
 	port.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: port.Plan().Generation})
+	fmt.Println("block", guard.block)
 	state := engine.Exits()
 	fmt.Println(state.Use, state.State, state.KillSwitch)
 	// Output:

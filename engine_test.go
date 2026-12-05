@@ -1,10 +1,12 @@
-package splitroute
+package splitroute_test
 
 import (
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/djylb/splitroute"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -20,18 +22,34 @@ import (
 )
 
 var (
-	pfx  = netip.MustParsePrefix
-	addr = netip.MustParseAddr
+	errUnknownName    = errors.New("unknown name")
+	errReadback       = errors.New("readback failed")
+	errStorageOffline = errors.New("storage offline")
 )
+
+const (
+	officePort      = "office"
+	homePort        = "home"
+	devicePort      = "device"
+	corpTunnelRule  = "DOMAIN-SUFFIX,corp.lan,tunnel"
+	matchTunnelRule = "MATCH,tunnel"
+	matchDirectRule = "MATCH,direct"
+	directName      = "direct.example"
+	databaseName    = "db.corp.lan"
+)
+
+func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
+func addr(s string) netip.Addr  { return netip.MustParseAddr(s) }
 
 // Rules: first hit from the top for names; IP rules become
 // ranges with the ones an earlier rule covers left out; MATCH decides the
 // rest and must be last; unknown types are refused; GEOIP/GEOSITE without
 // geodata are skipped (GEOIP,PRIVATE is ranges).
 func TestRules(t *testing.T) {
-	rs, err := Compile(RulesConfig{Rules: []string{
+	t.Parallel()
+	rs, err := splitroute.Compile(splitroute.RulesConfig{Rules: []string{
 		"DOMAIN,exact.corp.lan,direct",
-		"DOMAIN-SUFFIX,corp.lan,tunnel",
+		corpTunnelRule,
 		"DOMAIN-KEYWORD,ads,reject",
 		"GEOSITE,cn,direct",
 		"IP-CIDR,10.1.0.0/16,direct",
@@ -40,38 +58,51 @@ func TestRules(t *testing.T) {
 		"IP-CIDR,fd00::/8,reject",
 		"GEOIP,CN,direct",
 		"GEOIP,PRIVATE,direct",
-		"MATCH,tunnel",
+		matchTunnelRule,
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]Action{"exact.corp.lan": Direct, "a.corp.lan": Tunnel, "corp.lan": Tunnel,
-		"xads.example": Reject, "example.com": Tunnel} {
+	for name, want := range map[string]splitroute.Action{"exact.corp.lan": splitroute.Direct, "a.corp.lan": splitroute.Tunnel, "corp.lan": splitroute.Tunnel,
+		"xads.example": splitroute.Reject, "example.com": splitroute.Tunnel} {
 		if a, ok := rs.Name(name); !ok || a != want {
 			t.Errorf("%s: %v %v, want %v", name, a, ok, want)
 		}
 	}
-	if !slices.Equal(rs.Prefixes(Tunnel), []netip.Prefix{pfx("10.0.0.0/8")}) || !slices.Contains(rs.Prefixes(Direct), pfx("10.1.0.0/16")) ||
-		!slices.Equal(rs.Prefixes(Reject), []netip.Prefix{pfx("fd00::/8")}) || !slices.Contains(rs.Prefixes(Direct), pfx("192.168.0.0/16")) ||
-		slices.Contains(rs.Prefixes(Direct), pfx("10.0.0.0/8")) {
-		t.Fatalf("ranges: tunnel %v direct %v reject %v", rs.Prefixes(Tunnel), rs.Prefixes(Direct), rs.Prefixes(Reject))
+	checkRulePrefixes(t, rs)
+	checkRuleValidation(t)
+}
+
+func checkRulePrefixes(t *testing.T, rs *splitroute.Rules) {
+	t.Helper()
+	if !slices.Equal(rs.Prefixes(splitroute.Tunnel), []netip.Prefix{pfx("10.0.0.0/8")}) || !slices.Contains(rs.Prefixes(splitroute.Direct), pfx("10.1.0.0/16")) ||
+		!slices.Equal(rs.Prefixes(splitroute.Reject), []netip.Prefix{pfx("fd00::/8")}) || !slices.Contains(rs.Prefixes(splitroute.Direct), pfx("192.168.0.0/16")) ||
+		slices.Contains(rs.Prefixes(splitroute.Direct), pfx("10.0.0.0/8")) {
+		t.Fatalf("ranges: tunnel %v direct %v reject %v", rs.Prefixes(splitroute.Tunnel), rs.Prefixes(splitroute.Direct), rs.Prefixes(splitroute.Reject))
 	}
 	if !slices.Equal(rs.Status().Skipped, []string{"GEOSITE,cn,direct", "GEOIP,CN,direct"}) {
 		t.Fatalf("skipped %v", rs.Status().Skipped)
 	}
-	none, _ := Compile(RulesConfig{Rules: []string{"DOMAIN-SUFFIX,corp.lan,tunnel"}})
+}
+
+func checkRuleValidation(t *testing.T) {
+	t.Helper()
+	none, err := splitroute.Compile(splitroute.RulesConfig{Rules: []string{corpTunnelRule}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := none.Name("example.com"); ok {
 		t.Fatal("no MATCH decides nothing")
 	}
 	for _, bad := range []string{"IP-CIDR6,::/0,direct", "DOMAIN,a.b,proxy", "IP-CIDR,x,direct", "MATCH,tunnel\nx"} {
-		if _, err := Compile(RulesConfig{Rules: []string{bad}}); err == nil {
+		if _, err := splitroute.Compile(splitroute.RulesConfig{Rules: []string{bad}}); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if _, err := Compile(RulesConfig{Rules: []string{"MATCH,direct", "DOMAIN,a.b,tunnel"}}); err == nil {
+	if _, err := splitroute.Compile(splitroute.RulesConfig{Rules: []string{matchDirectRule, "DOMAIN,a.b,tunnel"}}); err == nil {
 		t.Error("rule after MATCH accepted")
 	}
-	if err := (Settings{Rules: []string{"DOMAIN,a.b,tunnel"}}).Validate(); err == nil {
+	if err := (splitroute.Settings{Rules: []string{"DOMAIN,a.b,tunnel"}}).Validate(); err == nil {
 		t.Error("name rule without dns accepted")
 	}
 }
@@ -80,32 +111,38 @@ func TestRules(t *testing.T) {
 // least recently used mapping idle for fakeReuse is reused, never one in
 // use; the DNS address and the broadcast address are never handed out.
 func TestFakePoolLifetime(t *testing.T) {
-	p := newFakePool(pfx("198.18.0.0/29")) // .1 DNS, .2–.6 fake, .7 broadcast
+	t.Parallel()
+	p := splitroute.NewFakePoolForTest(pfx("198.18.0.0/29")) // .1 DNS, .2–.6 fake, .7 broadcast
 	now := time.Unix(1000, 0)
-	var got []netip.Addr
-	for i := range 5 {
-		e := p.lookup(fmt.Sprintf("%c.x", 'a'+i), now)
-		if e == nil {
+	var got [5]netip.Addr
+	for i := range got {
+		got[i] = p.Lookup(fmt.Sprintf("%c.x", 'a'+i), now)
+		if !got[i].IsValid() {
 			t.Fatalf("name %d: pool exhausted early", i)
 		}
-		got = append(got, e.addr)
 	}
 	if got[0] != addr("198.18.0.2") || got[4] != addr("198.18.0.6") {
 		t.Fatalf("addresses %v", got)
 	}
-	if first := p.lookup("a.x", now); first == nil || first.addr != got[0] {
+	checkFakePoolReuse(t, p, now, got)
+}
+
+func checkFakePoolReuse(t *testing.T, p splitroute.FakePoolForTest, now time.Time, got [5]netip.Addr) {
+	t.Helper()
+	if first := p.Lookup("a.x", now); first != got[0] {
 		t.Fatal("a name changed its address")
 	}
-	if p.lookup("f.x", now.Add(fakeReuse-time.Second)) != nil {
+	if p.Lookup("f.x", now.Add(splitroute.FakeReuseForTest-time.Second)).IsValid() {
 		t.Fatal("a mapping in use was reused")
 	}
-	later := now.Add(fakeReuse)
-	p.get(got[1], later) // b.x is used by a flow: kept
-	e := p.lookup("f.x", later)
-	if f := p.get(got[2], later); e == nil || e.addr != got[2] || p.byName["c.x"] != nil || f == nil || f.name != "f.x" {
-		t.Fatalf("reuse took %v", e)
+	later := now.Add(splitroute.FakeReuseForTest)
+	p.Get(got[1], later) // b.x is used by a flow: kept
+	reused := p.Lookup("f.x", later)
+	name, found := p.Get(got[2], later)
+	if reused != got[2] || p.Has("c.x") || !found || name != "f.x" {
+		t.Fatalf("reuse took %v", reused)
 	}
-	if p.byName["b.x"] == nil || p.size() != 5 {
+	if !p.Has("b.x") || p.Size() != len(got) {
 		t.Fatal("used mapping evicted")
 	}
 }
@@ -121,11 +158,41 @@ func dnsQuery(name string, typ dnsx.Type) []byte {
 
 // dnsAnswers reads the dnsx.RCode and the A/AAAA addresses of a response; ok
 // false when it is not a response to dnsQuery's id.
-func dnsAnswers(b []byte) (rc dnsx.RCode, out []netip.Addr, ok bool) {
+func dnsAnswers(b []byte) (dnsx.RCode, []netip.Addr, bool) {
 	if len(b) < dnsx.HeaderLen || binary.BigEndian.Uint16(b) != 7 || b[2]&0x80 == 0 {
 		return 0, nil, false
 	}
+	var out []netip.Addr
 	rc, an := dnsx.RCode(b[3]&0xf), int(binary.BigEndian.Uint16(b[6:]))
+	off := dnsAnswerOffset(b)
+	for range an {
+		if off+12 > len(b) {
+			return rc, out, false
+		}
+		typ, n := dnsx.Type(binary.BigEndian.Uint16(b[off+2:])), int(binary.BigEndian.Uint16(b[off+10:]))
+		if n > len(b)-off-12 {
+			return rc, out, false
+		}
+		rd := b[off+12 : off+12+n]
+		if ip := dnsAnswerIP(typ, rd); ip.IsValid() {
+			out = append(out, ip)
+		}
+		off += 12 + n
+	}
+	return rc, out, true
+}
+
+func dnsAnswerIP(typ dnsx.Type, data []byte) netip.Addr {
+	switch {
+	case typ == dnsx.TypeA && len(data) == 4:
+		return netip.AddrFrom4([4]byte(data))
+	case typ == dnsx.TypeAAAA && len(data) == 16:
+		return netip.AddrFrom16([16]byte(data))
+	}
+	return netip.Addr{}
+}
+
+func dnsAnswerOffset(b []byte) int {
 	off := dnsx.HeaderLen
 	if binary.BigEndian.Uint16(b[4:]) == 1 {
 		for off < len(b) && b[off] != 0 {
@@ -133,21 +200,7 @@ func dnsAnswers(b []byte) (rc dnsx.RCode, out []netip.Addr, ok bool) {
 		}
 		off += 5
 	}
-	for range an {
-		if off+12 > len(b) {
-			return rc, out, false
-		}
-		typ, n := dnsx.Type(binary.BigEndian.Uint16(b[off+2:])), int(binary.BigEndian.Uint16(b[off+10:]))
-		rd := b[off+12 : off+12+n]
-		switch {
-		case typ == dnsx.TypeA && n == 4:
-			out = append(out, netip.AddrFrom4([4]byte(rd)))
-		case typ == dnsx.TypeAAAA && n == 16:
-			out = append(out, netip.AddrFrom16([16]byte(rd)))
-		}
-		off += 12 + n
-	}
-	return rc, out, true
+	return off
 }
 
 // query is the IP packet of a DNS question from 10.8.0.2:5353 to the DNS
@@ -157,46 +210,47 @@ func query(name string, typ dnsx.Type) []byte {
 }
 
 type harness struct {
-	m           *Engine
-	a           *Attachment
+	clock       *timeshim.Fake
+	m           *splitroute.Engine
+	a           *splitroute.Attachment
 	inj         chan []byte
 	asked       chan string
-	routes      chan Plan
+	routes      chan splitroute.Plan
 	unverified6 atomic.Bool // inject failed readback after a plan change
 }
 
-func newHarness(t *testing.T, s Settings) *harness {
+func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harness {
 	t.Helper()
 	clk := timeshim.NewFake(time.Unix(1000, 0))
 	local := func(_ context.Context, name string) ([]netip.Addr, time.Duration, error) {
 		switch name {
-		case "direct.example":
+		case directName:
 			return []netip.Addr{addr("192.0.2.1"), addr("2001:db8::1")}, 0, nil
-		case "db.corp.lan":
+		case databaseName:
 			return []netip.Addr{addr("10.7.0.9")}, 0, nil
 		}
 		return nil, 0, &net.DNSError{IsNotFound: true}
 	}
-	m, err := New(Config{Clock: clk, Policy: s, OnLocal: local})
+	m, err := splitroute.New(splitroute.Config{Clock: clk, Policy: s, OnLocal: local, OnQuery: onQuery})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{m: m, inj: make(chan []byte, 8), asked: make(chan string, 8), routes: make(chan Plan, 8)}
+	h := &harness{m: m, clock: clk, inj: make(chan []byte, 8), asked: make(chan string, 8), routes: make(chan splitroute.Plan, 8)}
 	resolve := func(_ context.Context, name string) ([]netip.Addr, time.Duration, error) {
 		h.asked <- name
 		switch name {
-		case "db.corp.lan":
+		case databaseName:
 			return []netip.Addr{addr("2001:db8::9"), addr("10.1.2.3")}, time.Minute, nil
 		case "secret.corp.lan":
-			return nil, 0, ErrRefused
+			return nil, 0, splitroute.ErrRefused
 		}
-		return nil, 0, errors.New("unknown name")
+		return nil, 0, errUnknownName
 	}
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
-	if err := m.Start(sc, StartOptions{}); err != nil {
-		t.Fatal(err)
+	if opErr := m.Start(sc, splitroute.StartOptions{}); opErr != nil {
+		t.Fatal(opErr)
 	}
-	h.a, err = m.Attach(sc, Port{ID: 1, Name: "office", OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
+	h.a, err = m.Attach(sc, splitroute.Port{ID: 1, Name: officePort, OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,12 +260,12 @@ func newHarness(t *testing.T, s Settings) *harness {
 		defer close(done)
 		h.a.Watch(ctx, func() {
 			plan := h.a.Plan()
-			h.a.Ack(IPv4, RouteReceipt{Generation: plan.Generation})
-			v6 := RouteReceipt{Generation: plan.Generation}
+			h.a.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: plan.Generation})
+			v6 := splitroute.RouteReceipt{Generation: plan.Generation}
 			if h.unverified6.Load() {
-				v6 = RouteReceipt{Err: errors.New("readback failed")}
+				v6 = splitroute.RouteReceipt{Err: errReadback}
 			}
-			h.a.Ack(IPv6, v6)
+			h.a.Ack(splitroute.IPv6, v6)
 			h.routes <- plan
 		})
 	}()
@@ -233,7 +287,7 @@ func (h *harness) ask(t *testing.T, name string, typ dnsx.Type) (dnsx.RCode, []n
 
 func (h *harness) askWire(t *testing.T, name string, typ dnsx.Type) []byte {
 	t.Helper()
-	if v := h.a.Outbound(query(name, typ)); v != Drop {
+	if v := h.a.Outbound(query(name, typ)); v != splitroute.Drop {
 		t.Fatal("DNS question passed to the channel")
 	}
 	var b []byte
@@ -270,8 +324,11 @@ func checkSums(t *testing.T, pkt []byte) {
 		t.Fatal("IPv4 header checksum")
 	}
 	l4 := pkt[20:]
+	if len(l4) > math.MaxUint16 {
+		t.Fatalf("transport payload too large: %d bytes", len(l4))
+	}
 	ps := uint32(binary.BigEndian.Uint16(pkt[12:])) + uint32(binary.BigEndian.Uint16(pkt[14:])) +
-		uint32(binary.BigEndian.Uint16(pkt[16:])) + uint32(binary.BigEndian.Uint16(pkt[18:])) + uint32(pkt[9]) + uint32(len(l4))
+		uint32(binary.BigEndian.Uint16(pkt[16:])) + uint32(binary.BigEndian.Uint16(pkt[18:])) + uint32(pkt[9]) + uint32(len(l4)&math.MaxUint16)
 	if sum(l4, ps) != 0xffff {
 		t.Fatal("transport checksum")
 	}
@@ -279,14 +336,15 @@ func checkSums(t *testing.T, pkt []byte) {
 
 // tcp is a TCP SYN from src to dst with a valid checksum.
 func tcp(src, dst netip.AddrPort) []byte {
-	seg := make([]byte, 20)
+	var seg [20]byte
 	binary.BigEndian.PutUint16(seg[0:], src.Port())
 	binary.BigEndian.PutUint16(seg[2:], dst.Port())
 	seg[12], seg[13] = 5<<4, 0x02
-	p := pkt.UDPPacket(src, dst, nil)[:20] // an IPv4 header to fill in
-	p = append(p[:20:20], seg...)
+	const headerLen = 20
+	p := pkt.UDPPacket(src, dst, nil)[:headerLen] // an IPv4 header to fill in
+	p = append(p[:headerLen:headerLen], seg[:]...)
 	p[9] = 6
-	binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+	binary.BigEndian.PutUint16(p[2:], uint16(headerLen+len(seg)))
 	binary.BigEndian.PutUint16(p[10:], 0)
 	var s uint32
 	for i := 0; i < 20; i += 2 {
@@ -313,34 +371,50 @@ func tcp(src, dst netip.AddrPort) []byte {
 // NXDOMAIN, direct names the host's own answer, AAAA of a tunnel name
 // empty; an address of the pool without a mapping never leaves.
 func TestFakeIPDNSAndTranslation(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSFakeIP, Include: []netip.Prefix{pfx("10.50.0.0/16")},
-		Rules: []string{"DOMAIN-SUFFIX,corp.lan,tunnel", "DOMAIN-KEYWORD,ads,reject", "MATCH,direct"}})
-	if p := h.a.Plan(); !slices.Contains(p.Extra, DefaultPool) || !slices.Contains(p.Include, pfx("10.50.0.0/16")) {
+	t.Parallel()
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSFakeIP, Include: []netip.Prefix{pfx("10.50.0.0/16")},
+		Rules: []string{corpTunnelRule, "DOMAIN-KEYWORD,ads,reject", matchDirectRule}}, nil)
+	if p := h.a.Plan(); !slices.Contains(p.Extra, splitroute.DefaultPool()) || !slices.Contains(p.Include, pfx("10.50.0.0/16")) {
 		t.Fatalf("plan %+v", p)
 	}
+	checkFakeIPCachedAnswer(t, h)
+	checkFakeIPDNSDecisions(t, h)
+	checkFakeIPTranslation(t, h.a)
+}
+
+func checkFakeIPCachedAnswer(t *testing.T, h *harness) {
+	t.Helper()
 	rc, as := h.ask(t, "DB.corp.lan", dnsx.TypeA)
-	if rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("198.18.0.2") || <-h.asked != "db.corp.lan" {
+	if rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("198.18.0.2") || <-h.asked != databaseName {
 		t.Fatalf("tunnel name: %v %v", rc, as)
 	}
-	if rc, as := h.ask(t, "db.corp.lan", dnsx.TypeA); rc != 0 || as[0] != addr("198.18.0.2") || len(h.asked) != 0 {
+	if rc, as := h.ask(t, databaseName, dnsx.TypeA); rc != 0 || len(as) != 1 || as[0] != addr("198.18.0.2") || len(h.asked) != 0 {
 		t.Fatalf("second answer re-resolved or changed: %v %v", rc, as)
 	}
-	if rc, as := h.ask(t, "db.corp.lan", dnsx.TypeAAAA); rc != 0 || len(as) != 0 {
+}
+
+func checkFakeIPDNSDecisions(t *testing.T, h *harness) {
+	t.Helper()
+	if rc, as := h.ask(t, databaseName, dnsx.TypeAAAA); rc != 0 || len(as) != 0 {
 		t.Fatalf("AAAA of a tunnel name: %v %v", rc, as)
 	}
 	if rc, _ := h.ask(t, "x.ads.example", dnsx.TypeA); rc != dnsx.RCodeNXDomain {
 		t.Fatalf("reject: %v", rc)
 	}
-	if rc, as := h.ask(t, "direct.example", dnsx.TypeAAAA); rc != 0 || !slices.Equal(as, []netip.Addr{addr("2001:db8::1")}) {
+	if rc, as := h.ask(t, directName, dnsx.TypeAAAA); rc != 0 || !slices.Equal(as, []netip.Addr{addr("2001:db8::1")}) {
 		t.Fatalf("direct: %v %v", rc, as)
 	}
 	if rc, _ := h.ask(t, "secret.corp.lan", dnsx.TypeA); rc != dnsx.RCodeRefused {
 		t.Fatalf("scope denied: %v", rc)
 	}
 	<-h.asked
+}
+
+func checkFakeIPTranslation(t *testing.T, a *splitroute.Attachment) {
+	t.Helper()
 	local := netip.MustParseAddrPort("10.8.0.2:40000")
 	syn := tcp(local, netip.MustParseAddrPort("198.18.0.2:443"))
-	if h.a.Outbound(syn) != Pass {
+	if a.Outbound(syn) != splitroute.Pass {
 		t.Fatal("flow to the fake address dropped")
 	}
 	if f, _ := pkt.FlowOf(syn); f.Dst != netip.MustParseAddrPort("10.1.2.3:443") {
@@ -348,16 +422,16 @@ func TestFakeIPDNSAndTranslation(t *testing.T) {
 	}
 	checkSums(t, syn)
 	reply := tcp(netip.MustParseAddrPort("10.1.2.3:443"), local)
-	h.a.Inbound(reply)
+	a.Inbound(reply)
 	if f, _ := pkt.FlowOf(reply); f.Src != netip.MustParseAddrPort("198.18.0.2:443") {
 		t.Fatalf("reply from %v", f.Src)
 	}
 	checkSums(t, reply)
-	if h.a.Outbound(tcp(local, netip.MustParseAddrPort("198.18.0.77:443"))) != Drop {
+	if a.Outbound(tcp(local, netip.MustParseAddrPort("198.18.0.77:443"))) != splitroute.Drop {
 		t.Fatal("unmapped fake address left")
 	}
 	other := tcp(local, netip.MustParseAddrPort("10.50.1.1:80"))
-	if h.a.Outbound(other) != Pass {
+	if a.Outbound(other) != splitroute.Pass {
 		t.Fatal("plain traffic dropped")
 	}
 	if f, _ := pkt.FlowOf(other); f.Dst.Addr() != addr("10.50.1.1") {
@@ -369,8 +443,9 @@ func TestFakeIPDNSAndTranslation(t *testing.T) {
 // get host routes into the device before the answer goes out, and lose
 // them after hostLife; a reload keeps applying (plan follows Set).
 func TestRealModeHostRoutes(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSReal, Rules: []string{"DOMAIN-SUFFIX,corp.lan,tunnel", "IP-CIDR,10.9.0.0/16,reject"}})
-	rc, as := h.ask(t, "db.corp.lan", dnsx.TypeA)
+	t.Parallel()
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSReal, Rules: []string{corpTunnelRule, "IP-CIDR,10.9.0.0/16,reject"}}, nil)
+	rc, as := h.ask(t, databaseName, dnsx.TypeA)
 	if rc != 0 || !slices.Equal(as, []netip.Addr{addr("10.7.0.9")}) {
 		t.Fatalf("answer %v %v", rc, as)
 	}
@@ -378,18 +453,23 @@ func TestRealModeHostRoutes(t *testing.T) {
 	if !slices.Contains(p.Extra, pfx("10.7.0.9/32")) || !slices.Contains(p.Extra, pfx("198.18.0.1/32")) || !slices.Contains(p.Include, pfx("10.9.0.0/16")) {
 		t.Fatalf("plan %+v", p)
 	}
-	if h.a.Outbound(tcp(netip.MustParseAddrPort("10.8.0.2:1"), netip.MustParseAddrPort("10.9.1.1:80"))) != Drop {
+	if h.a.Outbound(tcp(netip.MustParseAddrPort("10.8.0.2:1"), netip.MustParseAddrPort("10.9.1.1:80"))) != splitroute.Drop {
 		t.Fatal("reject range passed")
 	}
-	clk := h.m.clock.(*timeshim.Fake)
+	checkHostRouteExpiryAndReload(t, h)
+}
+
+func checkHostRouteExpiryAndReload(t *testing.T, h *harness) {
+	t.Helper()
+	clk := h.clock
 	if err := clk.WaitPending(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	clk.Advance(hostLife + sweepEvery)
+	clk.Advance(splitroute.HostLifeForTest + splitroute.SweepEveryForTest)
 	if p := <-h.routes; slices.Contains(p.Extra, pfx("10.7.0.9/32")) {
 		t.Fatal("host route kept past its life")
 	}
-	if err := h.m.SetPolicy(Settings{Global: true, Exclude: []netip.Prefix{pfx("192.0.2.0/24")}}); err != nil {
+	if err := h.m.SetPolicy(splitroute.Settings{Global: true, Exclude: []netip.Prefix{pfx("192.0.2.0/24")}}); err != nil {
 		t.Fatal(err)
 	}
 	if p := <-h.routes; !p.Global || len(p.Extra) != 0 || !slices.Equal(p.Exclude, []netip.Prefix{pfx("192.0.2.0/24")}) {
@@ -403,19 +483,20 @@ func TestRealModeHostRoutes(t *testing.T) {
 // An installation attempt can complete with one family's gateway still
 // wrong. Repeated queries for an existing host must check readback again.
 func TestTunnelNameRequiresAppliedFamily(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSReal, Rules: []string{"MATCH,tunnel"}})
+	t.Parallel()
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSReal, Rules: []string{matchTunnelRule}}, nil)
 	h.unverified6.Store(true)
 	for range 2 {
-		if code, addrs := h.ask(t, "direct.example", dnsx.TypeAAAA); code != dnsx.RCodeOK || len(addrs) != 0 {
+		if code, addrs := h.ask(t, directName, dnsx.TypeAAAA); code != dnsx.RCodeOK || len(addrs) != 0 {
 			t.Fatalf("unverified IPv6 route answered %v, %v", addrs, code)
 		}
 	}
-	if code, addrs := h.ask(t, "direct.example", dnsx.TypeA); code != dnsx.RCodeOK || !slices.Equal(addrs, []netip.Addr{addr("192.0.2.1")}) {
+	if code, addrs := h.ask(t, directName, dnsx.TypeA); code != dnsx.RCodeOK || !slices.Equal(addrs, []netip.Addr{addr("192.0.2.1")}) {
 		t.Fatalf("working IPv4 route answered %v, %v", addrs, code)
 	}
 	h.unverified6.Store(false)
-	h.a.Ack(IPv6, RouteReceipt{Generation: h.a.Plan().Generation})
-	if code, addrs := h.ask(t, "direct.example", dnsx.TypeAAAA); code != dnsx.RCodeOK || !slices.Equal(addrs, []netip.Addr{addr("2001:db8::1")}) {
+	h.a.Ack(splitroute.IPv6, splitroute.RouteReceipt{Generation: h.a.Plan().Generation})
+	if code, addrs := h.ask(t, directName, dnsx.TypeAAAA); code != dnsx.RCodeOK || !slices.Equal(addrs, []netip.Addr{addr("2001:db8::1")}) {
 		t.Fatalf("verified IPv6 route answered %v, %v", addrs, code)
 	}
 }
@@ -423,31 +504,33 @@ func TestTunnelNameRequiresAppliedFamily(t *testing.T) {
 // One access end is intercepted at a time: the others get an empty plan
 // until the first is released.
 func TestDNSProtocolQueryNotImplemented(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSReal, Rules: []string{"MATCH,direct"}})
+	t.Parallel()
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSReal, Rules: []string{matchDirectRule}}, nil)
 	const axfr dnsx.Type = 252
-	if code, answers := h.ask(t, "direct.example", axfr); code != dnsx.RCodeNotImp || len(answers) != 0 {
+	if code, answers := h.ask(t, directName, axfr); code != dnsx.RCodeNotImp || len(answers) != 0 {
 		t.Fatalf("AXFR: code %v, answers %v", code, answers)
 	}
 }
 
 func TestOneAccessEnd(t *testing.T) {
-	m, err := New(Config{Policy: Settings{Global: true}})
+	t.Parallel()
+	m, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{Global: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
-	if err := m.Start(sc, StartOptions{}); err != nil {
-		t.Fatal(err)
+	if opErr := m.Start(sc, splitroute.StartOptions{}); opErr != nil {
+		t.Fatal(opErr)
 	}
-	a, err := m.Attach(sc, Port{ID: 1})
+	a, err := m.Attach(sc, splitroute.Port{ID: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a == nil || !a.Plan().Global {
 		t.Fatal("first end not intercepted")
 	}
-	b, err := m.Attach(sc, Port{ID: 2})
+	b, err := m.Attach(sc, splitroute.Port{ID: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,8 +547,8 @@ func TestOneAccessEnd(t *testing.T) {
 // the private names resolver is asked first (its names and the
 // NXDOMAIN of its suffix); other names go on to the rules.
 func TestNamesAskedFirst(t *testing.T) {
-	h := newHarness(t, Settings{DNS: DNSReal, Include: []netip.Prefix{pfx("10.50.0.0/16")}, Rules: []string{"MATCH,direct"}})
-	h.m.names = func(q []byte) ([]byte, bool) {
+	t.Parallel()
+	names := func(q []byte) ([]byte, bool) {
 		x, _, _ := dnsx.ParseQuery(q)
 		switch x.Name {
 		case "web.private.test":
@@ -477,13 +560,14 @@ func TestNamesAskedFirst(t *testing.T) {
 		}
 		return nil, false
 	}
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSReal, Include: []netip.Prefix{pfx("10.50.0.0/16")}, Rules: []string{matchDirectRule}}, names)
 	if rc, as := h.ask(t, "web.private.test", dnsx.TypeA); rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("127.100.0.7") {
 		t.Fatalf("name: %v %v", rc, as)
 	}
 	if rc, _ := h.ask(t, "gone.private.test", dnsx.TypeA); rc != dnsx.RCodeNXDomain {
 		t.Fatalf("NX: %v", rc)
 	}
-	if rc, as := h.ask(t, "direct.example", dnsx.TypeA); rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("192.0.2.1") {
+	if rc, as := h.ask(t, directName, dnsx.TypeA); rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("192.0.2.1") {
 		t.Fatalf("other names: %v %v", rc, as)
 	}
 }
@@ -493,45 +577,36 @@ func TestNamesAskedFirst(t *testing.T) {
 // may have handed out, so applications that still cache one never reach
 // another name through it.
 func TestFakeCursorSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	st := new(memoryCursor)
 	clk := timeshim.NewFake(time.Unix(1000, 0))
-	run := func() *Engine {
-		m, err := New(Config{Clock: clk, Policy: Settings{DNS: DNSFakeIP}})
+	run := func() *splitroute.Engine {
+		m, err := splitroute.New(splitroute.Config{Clock: clk, Policy: splitroute.Settings{DNS: splitroute.DNSFakeIP}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := m.Start(sc, StartOptions{Cursor: st}); err != nil {
+		if err := m.Start(sc, splitroute.StartOptions{Cursor: st}); err != nil {
 			t.Fatal(err)
 		}
 		return m
 	}
 	m := run()
 	var last netip.Addr
-	for i := range fakeReserve {
-		m.mu.Lock()
-		p := m.pool
-		e := p.lookup(fmt.Sprintf("n%d.example", i), clk.Now())
-		want := p.want
-		m.mu.Unlock()
-		if e == nil {
+	for i := range splitroute.FakeReserveForTest {
+		last = splitroute.AllocateFakeForTest(m, fmt.Sprintf("n%d.example", i), clk.Now())
+		if !last.IsValid() {
 			t.Fatalf("fake IP allocation %d failed", i)
-		}
-		last = e.addr
-		if want.IsValid() {
-			m.saveFake(p, want)
 		}
 	}
 	m2 := run()
-	m2.mu.Lock()
-	e := m2.pool.lookup("again.example", clk.Now())
-	m2.mu.Unlock()
-	if e == nil {
+	next := splitroute.AllocateFakeForTest(m2, "again.example", clk.Now())
+	if !next.IsValid() {
 		t.Fatal("fake IP allocation after restart failed")
 	}
-	if !last.Less(e.addr) {
-		t.Fatalf("restart handed out %v, at or before %v of the last run", e.addr, last)
+	if !last.Less(next) {
+		t.Fatalf("restart handed out %v, at or before %v of the last run", next, last)
 	}
 }
 
@@ -540,31 +615,29 @@ type memoryCursor struct{ mark netip.Addr }
 func (s *memoryCursor) LoadCursor(netip.Prefix) (netip.Addr, error)   { return s.mark, nil }
 func (s *memoryCursor) SaveCursor(_ netip.Prefix, a netip.Addr) error { s.mark = a; return nil }
 
-func TestPolicyDiagnosticsAndLifecycleErrors(t *testing.T) {
-	err := (Settings{DNS: 100, Include: []netip.Prefix{{}}, Pool: pfx("::/64"),
+func TestPolicyValidationErrors(t *testing.T) {
+	t.Parallel()
+	err := (splitroute.Settings{DNS: 100, Include: []netip.Prefix{{}}, Pool: pfx("::/64"),
 		Rules: []string{"unknown", "ALSO-UNKNOWN"}}).Validate()
-	var invalid Errors
-	if !errors.As(err, &invalid) || !errors.Is(err, ErrInvalid) || len(invalid) != 5 {
+	var invalid splitroute.Errors
+	if !errors.As(err, &invalid) || !errors.Is(err, splitroute.ErrInvalid) || len(invalid) != 5 {
 		t.Fatalf("validation errors = %v", err)
 	}
-	rule, err := ParseRule("IP-CIDR,192.0.2.1/24,reject")
-	if err != nil || rule.Action != Reject {
+	rule, err := splitroute.ParseRule("IP-CIDR,192.0.2.1/24,reject")
+	if err != nil || rule.Action != splitroute.Reject {
 		t.Fatalf("rule = %+v, %v", rule, err)
 	}
+}
+
+func TestPolicyDiagnostics(t *testing.T) {
+	t.Parallel()
 	const geoRule = "GEOSITE,missing,tunnel"
-	settings := Settings{DNS: DNSReal, Rules: []string{"IP-CIDR,192.0.2.0/24,reject", geoRule}}
-	m, err := New(Config{Policy: settings})
+	settings := splitroute.Settings{DNS: splitroute.DNSReal, Rules: []string{"IP-CIDR,192.0.2.0/24,reject", geoRule}}
+	m, err := splitroute.New(splitroute.Config{Policy: settings})
 	if err != nil || m == nil {
 		t.Fatalf("New = %p, %v", m, err)
 	}
-	if action, ok := m.rules.IP(addr("192.0.2.42")); !ok || action != Reject {
-		t.Fatalf("IP rule = %v, %v", action, ok)
-	}
-	prefixes := m.rules.Prefixes(Reject)
-	prefixes[0] = netip.Prefix{}
-	if m.rules.Prefixes(Reject)[0] != pfx("192.0.2.0/24") {
-		t.Fatal("modified the compiled rules")
-	}
+	checkCompiledRulesCopy(t, splitroute.CompiledRulesForTest(m))
 	st := m.RuleStatus()
 	if !st.NeedsGeoSite || st.NeedsGeoIP || !slices.Equal(st.Skipped, []string{geoRule}) {
 		t.Fatalf("status = %+v", st)
@@ -573,24 +646,45 @@ func TestPolicyDiagnosticsAndLifecycleErrors(t *testing.T) {
 	if err := m.RefreshGeo(); err != nil || !slices.Equal(m.RuleStatus().Skipped, []string{geoRule}) {
 		t.Fatalf("refresh: %v, %+v", err, m.RuleStatus())
 	}
-	if settings.Prefix() != DefaultPool || settings.DNSAddr() != DefaultPool.Addr().Next() {
+	if settings.Prefix() != splitroute.DefaultPool() || settings.DNSAddr() != splitroute.DefaultPool().Addr().Next() {
 		t.Fatal("policy defaults")
+	}
+}
+
+func checkCompiledRulesCopy(t *testing.T, compiled *splitroute.Rules) {
+	t.Helper()
+	if action, ok := compiled.IP(addr("192.0.2.42")); !ok || action != splitroute.Reject {
+		t.Fatalf("IP rule = %v, %v", action, ok)
+	}
+	prefixes := compiled.Prefixes(splitroute.Reject)
+	prefixes[0] = netip.Prefix{}
+	if compiled.Prefixes(splitroute.Reject)[0] != pfx("192.0.2.0/24") {
+		t.Fatal("modified the compiled rules")
+	}
+}
+
+func TestLifecycleErrors(t *testing.T) {
+	t.Parallel()
+	settings := splitroute.Settings{DNS: splitroute.DNSReal}
+	m, err := splitroute.New(splitroute.Config{Policy: settings})
+	if err != nil {
+		t.Fatal(err)
 	}
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
-	if err := m.Start(sc, StartOptions{Choice: Choice{Mode: ChoiceOff, Port: "office"}}); !errors.Is(err, ErrInvalid) {
+	if err := m.Start(sc, splitroute.StartOptions{Choice: splitroute.Choice{Mode: splitroute.ChoiceOff, Port: officePort}}); !errors.Is(err, splitroute.ErrInvalid) {
 		t.Fatalf("invalid choice: %v", err)
 	}
-	if err := m.Start(sc, StartOptions{}); err != nil {
+	if err := m.Start(sc, splitroute.StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Start(sc, StartOptions{}); !errors.Is(err, ErrStarted) {
+	if err := m.Start(sc, splitroute.StartOptions{}); !errors.Is(err, splitroute.ErrStarted) {
 		t.Fatalf("second start: %v", err)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetPolicy(settings); !errors.Is(err, ErrClosed) {
+	if err := m.SetPolicy(settings); !errors.Is(err, splitroute.ErrClosed) {
 		t.Fatalf("closed engine: %v", err)
 	}
 }
@@ -610,24 +704,25 @@ func (s *failingCursor) LoadCursor(pool netip.Prefix) (netip.Addr, error) {
 }
 
 func TestPolicyOnlyLoadsCursorForNewPool(t *testing.T) {
+	t.Parallel()
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
-	settings := Settings{DNS: DNSFakeIP}
-	m, err := New(Config{Policy: settings})
+	settings := splitroute.Settings{DNS: splitroute.DNSFakeIP}
+	m, err := splitroute.New(splitroute.Config{Policy: settings})
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := &failingCursor{}
-	if err := m.Start(sc, StartOptions{Cursor: store}); err != nil {
+	if err := m.Start(sc, splitroute.StartOptions{Cursor: store}); err != nil {
 		t.Fatal(err)
 	}
 	settings.Global = true
 	if err := m.SetPolicy(settings); err != nil || store.loads != 1 {
 		t.Fatalf("unchanged cursor: %v, %d loads", err, store.loads)
 	}
-	store.loadErr = errors.New("storage offline")
+	store.loadErr = errStorageOffline
 	settings.Pool = pfx("198.19.0.0/24")
-	if err := m.SetPolicy(settings); !errors.Is(err, store.loadErr) || m.Settings().Prefix() != DefaultPool {
+	if err := m.SetPolicy(settings); !errors.Is(err, store.loadErr) || m.Settings().Prefix() != splitroute.DefaultPool() {
 		t.Fatalf("failed pool activation: %v, policy %+v", err, m.Settings())
 	}
 }

@@ -1,7 +1,6 @@
 package splitroute
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -31,11 +30,11 @@ func ParseDNSMode(s string) (DNSMode, error) {
 	case "fake-ip":
 		return DNSFakeIP, nil
 	}
-	return 0, &FieldError{Field: "DNS", Err: fmt.Errorf("%q: want off, real or fake-ip", s)}
+	return 0, &FieldError{Field: "DNS", Err: fmt.Errorf("%q: %w", s, errDNSMode)}
 }
 
-// DefaultPool is the default IPv4 pool, from the RFC 2544 benchmarking range.
-var DefaultPool = netip.MustParsePrefix("198.18.0.0/16")
+// DefaultPool returns the default IPv4 pool, from the RFC 2544 benchmarking range.
+func DefaultPool() netip.Prefix { return netip.MustParsePrefix("198.18.0.0/16") }
 
 // Settings configure the routing policy and DNS mode.
 type Settings struct {
@@ -75,7 +74,7 @@ func (s Settings) DNSAddr() netip.Addr { return s.Prefix().Addr().Next() }
 // Prefix returns the masked IPv4 pool or DefaultPool.
 func (s Settings) Prefix() netip.Prefix {
 	if !s.Pool.IsValid() {
-		return DefaultPool
+		return DefaultPool()
 	}
 	return s.Pool.Masked()
 }
@@ -84,24 +83,15 @@ func (s Settings) Prefix() netip.Prefix {
 func (s Settings) Validate() error {
 	var invalid Errors
 	if s.DNS > DNSFakeIP {
-		invalid = append(invalid, &FieldError{Field: "DNS", Err: errors.New("unknown mode")})
+		invalid = append(invalid, &FieldError{Field: "DNS", Err: errUnknownDNSMode})
 	}
-	for _, group := range []struct {
-		field    string
-		prefixes []netip.Prefix
-	}{{"Include", s.Include}, {"Exclude", s.Exclude}} {
-		for i, p := range group.prefixes {
-			if !p.IsValid() || p.Addr().Is4In6() {
-				invalid = append(invalid, &FieldError{Field: fmt.Sprintf("%s[%d]", group.field, i), Err: errors.New("invalid IP prefix")})
-			}
-		}
-	}
+	invalid = s.validateRoutePrefixes(invalid)
 	p := s.Prefix()
 	if !p.Addr().Is4() || p.Bits() > 30 {
-		invalid = append(invalid, &FieldError{Field: "Pool", Err: errors.New("want an IPv4 CIDR of at least 4 addresses")})
+		invalid = append(invalid, &FieldError{Field: "Pool", Err: errIPv4Pool})
 	}
 	if a := s.TCPSource6; a.IsValid() && (!a.Is6() || a.Is4In6() || !a.IsGlobalUnicast() || a.Zone() != "") {
-		invalid = append(invalid, &FieldError{Field: "TCPSource6", Err: errors.New("want an unzoned IPv6 unicast address")})
+		invalid = append(invalid, &FieldError{Field: "TCPSource6", Err: errTCPSource6})
 	}
 	_, ruleErrors := parseRules(s.Rules, s.DNS == DNSOff)
 	invalid = append(invalid, ruleErrors...)
@@ -109,6 +99,20 @@ func (s Settings) Validate() error {
 		return invalid
 	}
 	return nil
+}
+
+func (s Settings) validateRoutePrefixes(invalid Errors) Errors {
+	for _, group := range []struct {
+		field    string
+		prefixes []netip.Prefix
+	}{{"Include", s.Include}, {"Exclude", s.Exclude}} {
+		for i, p := range group.prefixes {
+			if !p.IsValid() || p.Addr().Is4In6() {
+				invalid = append(invalid, &FieldError{Field: fmt.Sprintf("%s[%d]", group.field, i), Err: errInvalidPrefix})
+			}
+		}
+	}
+	return invalid
 }
 
 // Settings returns a copy of the current policy.

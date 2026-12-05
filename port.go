@@ -43,6 +43,7 @@ func (p Plan) Routes() []netip.Prefix {
 // Family identifies an IP address family.
 type Family uint8
 
+// Route address families.
 const (
 	IPv4 Family = 4
 	IPv6 Family = 6
@@ -64,6 +65,7 @@ type RouteReceipt struct {
 // Verdict is the action for an outbound packet.
 type Verdict uint8
 
+// Outbound packet verdicts.
 const (
 	Pass Verdict = iota
 	Drop
@@ -100,7 +102,7 @@ type GuardOptions struct {
 // SetBlock replaces only the blocking state. Close is idempotent and can
 // be retried if it fails.
 type Guard interface {
-	SetBlock(GuardOptions) error
+	SetBlock(options GuardOptions) error
 	Close() error
 }
 
@@ -112,6 +114,6 @@ type Guard interface {
 // saves, and stops allocating fresh addresses at an unsaved reservation
 // boundary. Retain records for prefixes that may be selected again.
 type CursorStore interface {
-	LoadCursor(netip.Prefix) (netip.Addr, error)
-	SaveCursor(netip.Prefix, netip.Addr) error
+	LoadCursor(pool netip.Prefix) (netip.Addr, error)
+	SaveCursor(pool netip.Prefix, cursor netip.Addr) error
 }

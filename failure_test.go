@@ -1,8 +1,9 @@
-package splitroute
+package splitroute_test
 
 import (
 	"context"
 	"errors"
+	"github.com/djylb/splitroute"
 	"net/netip"
 	"slices"
 	"testing"
@@ -14,20 +15,21 @@ import (
 )
 
 func TestDetachedDNSCannotInstallMapping(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	sc := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
-	m, err := New(Config{Policy: Settings{DNS: DNSFakeIP, Rules: []string{"MATCH,tunnel"}}})
+	m, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{DNS: splitroute.DNSFakeIP, Rules: []string{matchTunnelRule}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.Start(sc, StartOptions{}); err != nil {
+	if err = m.Start(sc, splitroute.StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	entered, complete := make(chan struct{}), make(chan struct{})
 	injected := make(chan struct{}, 1)
-	a, err := m.Attach(sc, Port{
+	a, err := m.Attach(sc, splitroute.Port{
 		OnResolve: func(ctx context.Context, _ string) ([]netip.Addr, time.Duration, error) {
 			close(entered)
 			select {
@@ -41,8 +43,13 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.Ack(IPv4, RouteReceipt{Generation: a.Plan().Generation})
-	if a.Outbound(query("late.example", dnsx.TypeA)) != Drop {
+	a.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: a.Plan().Generation})
+	checkDetachDuringResolution(ctx, t, m, a, entered, complete, injected)
+}
+
+func checkDetachDuringResolution(ctx context.Context, t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, entered <-chan struct{}, complete chan<- struct{}, injected <-chan struct{}) {
+	t.Helper()
+	if a.Outbound(query("late.example", dnsx.TypeA)) != splitroute.Drop {
 		t.Fatal("query escaped")
 	}
 	select {
@@ -57,22 +64,23 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 		t.Fatal("response survived detach")
 	default:
 	}
-	if e := m.pool.byName["late.example"]; e == nil || e.real.IsValid() {
-		t.Fatalf("late mapping %+v", e)
+	if resolved, exists := splitroute.FakeMappingForTest(m, "late.example"); !exists || resolved.IsValid() {
+		t.Fatalf("late mapping: real %v, exists %v", resolved, exists)
 	}
 }
 
 func TestTransportReentryWithdrawsPlan(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	sc := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	g := new(fakeGuard)
-	m, err := New(Config{OnGuard: g.fn, Policy: Settings{Exit: "uplink"}})
+	m, err := splitroute.New(splitroute.Config{OnGuard: g.callback(), Policy: splitroute.Settings{Exit: "uplink"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.Start(sc, StartOptions{}); err != nil {
+	if err = m.Start(sc, splitroute.StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	peer := netip.MustParseAddrPort("203.0.113.8:443")
@@ -82,7 +90,7 @@ func TestTransportReentryWithdrawsPlan(t *testing.T) {
 		}
 	}
 	got := make(chan error, 1)
-	a, err := m.Attach(sc, Port{Name: "uplink", OnLoop: func(e error) { got <- e }})
+	a, err := m.Attach(sc, splitroute.Port{Name: "uplink", OnLoop: func(e error) { got <- e }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,48 +99,59 @@ func TestTransportReentryWithdrawsPlan(t *testing.T) {
 		!slices.Equal(plan.Exclude, []netip.Prefix{pfx("203.0.113.8/32")}) {
 		t.Fatalf("plan %+v", plan)
 	}
+	checkTransportLoop(ctx, t, m, a, peer, got)
+}
+
+func checkTransportLoop(ctx context.Context, t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, peer netip.AddrPort, got <-chan error) {
+	t.Helper()
 	b := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.2:5000"), peer, nil)
-	if a.Outbound(b) != Drop || a.Plan().Active() {
+	if a.Outbound(b) != splitroute.Drop || a.Plan().Active() {
 		t.Fatal("transport packet escaped")
 	}
-	if err := a.ReportLoop(); !errors.Is(err, ErrLoop) {
+	if err := a.ReportLoop(); !errors.Is(err, splitroute.ErrLoop) {
 		t.Fatal(err)
 	}
 	select {
 	case e := <-got:
-		if !errors.Is(e, ErrLoop) {
+		if !errors.Is(e, splitroute.ErrLoop) {
 			t.Fatal(e)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if e := m.Exits(); e.State != ExitLost || !e.KillSwitch {
+	if e := m.Exits(); e.State != splitroute.ExitLost || !e.KillSwitch {
 		t.Fatalf("egress %+v", e)
 	}
 }
 
 func TestOutboundReturnsWhileDeviceInjectIsBlocked(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	sc := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { sc.Close(nil); <-sc.Finished() }()
-	m, err := New(Config{Policy: Settings{Exit: "device"}})
+	m, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{Exit: devicePort}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Start(sc, StartOptions{}); err != nil {
-		t.Fatal(err)
+	if opErr := m.Start(sc, splitroute.StartOptions{}); opErr != nil {
+		t.Fatal(opErr)
 	}
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	defer close(release)
-	a, err := m.Attach(sc, Port{Name: "device", OnInject: func([]byte) {
+	a, err := m.Attach(sc, splitroute.Port{Name: devicePort, OnInject: func([]byte) {
 		entered <- struct{}{}
 		<-release
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := make(chan Verdict, 1)
+	checkBlockedInjection(ctx, t, sc, a, entered)
+}
+
+func checkBlockedInjection(ctx context.Context, t *testing.T, sc *lifecycle.Scope, a *splitroute.Attachment, entered <-chan struct{}) {
+	t.Helper()
+	out := make(chan splitroute.Verdict, 1)
 	if err := sc.Go("test.outbound", func(context.Context) error {
 		out <- a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44")))
 		return nil
@@ -146,15 +165,15 @@ func TestOutboundReturnsWhileDeviceInjectIsBlocked(t *testing.T) {
 	}
 	select {
 	case verdict := <-out:
-		if verdict != Drop {
+		if verdict != splitroute.Drop {
 			t.Fatal("unverified IPv6 route passed")
 		}
 	case <-ctx.Done():
 		t.Fatal("Outbound waited for the device")
 	}
 	// Receipt publication can make progress during injected device I/O.
-	a.Ack(IPv6, RouteReceipt{Generation: a.Plan().Generation})
-	if a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44"))) != Pass {
+	a.Ack(splitroute.IPv6, splitroute.RouteReceipt{Generation: a.Plan().Generation})
+	if a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44"))) != splitroute.Pass {
 		t.Fatal("fresh receipt was not observed")
 	}
 }

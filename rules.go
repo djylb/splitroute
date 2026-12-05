@@ -45,7 +45,7 @@ func parseAction(s string) (Action, error) {
 	case "reject":
 		return Reject, nil
 	}
-	return 0, fmt.Errorf("action %q: want tunnel, direct or reject", s)
+	return 0, fmt.Errorf("action %q: %w", s, errAction)
 }
 
 // Rule kinds.
@@ -87,18 +87,22 @@ func parseRule(s string) (Rule, error) {
 		return Rule{Kind: kMatch, Action: a}, err
 	}
 	if len(f) != 3 || f[1] == "" {
-		return Rule{}, errors.New("want TYPE,VALUE,ACTION or MATCH,ACTION")
+		return Rule{}, errRuleSyntax
 	}
 	a, err := parseAction(f[2])
 	if err != nil {
 		return Rule{}, err
 	}
-	r := Rule{Kind: f[0], Value: f[1], Action: a}
+	return normalizeRule(Rule{Kind: f[0], Value: f[1], Action: a})
+}
+
+func normalizeRule(r Rule) (Rule, error) {
+	value := r.Value
 	switch r.Kind {
 	case kDomain, kSuffix, kKeyword:
 		r.Value = strings.ToLower(strings.TrimSuffix(r.Value, "."))
 		if _, err := geomatch.Compile([]string{r.geo()}); err != nil {
-			return Rule{}, fmt.Errorf("%s value %q: not a domain", r.Kind, f[1])
+			return Rule{}, fmt.Errorf("%s value %q: %w", r.Kind, value, errRuleDomain)
 		}
 	case kGeosite, kGeoIP:
 		r.Value = strings.ToLower(r.Value)
@@ -114,18 +118,18 @@ func parseRule(s string) (Rule, error) {
 	case kCIDR:
 		p, err := netip.ParsePrefix(r.Value)
 		if err != nil {
-			return Rule{}, fmt.Errorf("IP-CIDR value %q: not a CIDR", r.Value)
+			return Rule{}, fmt.Errorf("IP-CIDR value %q: %w", r.Value, errRuleCIDR)
 		}
 		r.prefix = p.Masked()
 	default:
-		return Rule{}, fmt.Errorf("rule type %q: not supported (DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, GEOSITE, IP-CIDR, GEOIP, IP-ASN, MATCH)", r.Kind)
+		return Rule{}, fmt.Errorf("rule type %q: %w", r.Kind, errRuleKind)
 	}
 	return r, nil
 }
 
 // parseASNValue parses the value of an IP-ASN rule: an AS number with or
 // without an AS prefix, which ! negates.
-func parseASNValue(v string) (asn uint32, negate bool, err error) {
+func parseASNValue(v string) (uint32, bool, error) {
 	s, negate := strings.CutPrefix(strings.TrimSpace(v), "!")
 	s = strings.TrimSpace(s)
 	if len(s) > 2 && strings.EqualFold(s[:2], "AS") {
@@ -133,7 +137,7 @@ func parseASNValue(v string) (asn uint32, negate bool, err error) {
 	}
 	n, perr := strconv.ParseUint(s, 10, 32)
 	if perr != nil || n == 0 {
-		return 0, false, fmt.Errorf("IP-ASN value %q: not an AS number", v)
+		return 0, false, fmt.Errorf("IP-ASN value %q: %w", v, errRuleASN)
 	}
 	return uint32(n), negate, nil
 }
@@ -141,6 +145,10 @@ func parseASNValue(v string) (asn uint32, negate bool, err error) {
 // named reports a rule decided by a name (needs dns).
 func (r Rule) named() bool {
 	return r.Kind == kDomain || r.Kind == kSuffix || r.Kind == kKeyword || r.Kind == kGeosite
+}
+
+func (r Rule) isPrivateGeoIP() bool {
+	return r.Kind == kGeoIP && r.Value == "private"
 }
 
 // geo is the geomatch text of a name rule.
@@ -206,129 +214,170 @@ func Compile(c RulesConfig) (*Rules, error) {
 }
 
 func compileRules(c RulesConfig, skipped map[string]bool) (*Rules, error) {
-	rules, geo, geoMax := c.Rules, c.Geo, c.GeoIPRoutesMax
+	rules, geo := c.Rules, c.Geo
 	fallback := geo == nil
 	if fallback {
 		geo = geomatch.NewGeoData(geomatch.GeoFiles{})
 	}
-	if geoMax == 0 {
-		geoMax = DefaultGeoIPRoutes
-	}
+	geoMax := geoRouteLimit(c.GeoIPRoutesMax)
 	rs := &Rules{ip: make(map[netip.Prefix]Action)}
-	addIP := func(p netip.Prefix, a Action) bool {
-		for b := 0; b <= p.Bits(); b++ {
-			if _, ok := rs.ip[netip.PrefixFrom(p.Addr(), b).Masked()]; ok {
-				return false // shadowed by an earlier rule
-			}
-		}
-		rs.ip[p] = a
-		bits := &rs.bits4
-		if p.Addr().Is6() {
-			bits = &rs.bits6
-		}
-		if !slices.Contains(*bits, p.Bits()) {
-			*bits = append(*bits, p.Bits())
-		}
-		switch a {
-		case Tunnel:
-			rs.tunnel = append(rs.tunnel, p)
-		case Direct:
-			rs.direct = append(rs.direct, p)
-		case Reject:
-			rs.reject = append(rs.reject, p)
-		}
-		return true
-	}
 	parsed, invalid := parseRules(rules, false)
 	if len(invalid) != 0 {
 		return nil, invalid
 	}
-	missingNames := make(map[string]bool)
-	for i, r := range parsed {
-		s := rules[i]
-		switch {
-		case r.Kind == kMatch:
-			rs.names = append(rs.names, nameRule{action: r.Action})
-		case r.Kind == kCIDR:
-			addIP(r.prefix, r.Action)
-		case r.Kind == kGeoIP && r.Value == "private" && fallback && c.PrivatePrefixes != nil:
-			for _, p := range c.PrivatePrefixes {
-				if !p.IsValid() || p.Addr().Is4In6() {
-					return nil, &FieldError{Field: "PrivatePrefixes", Err: errors.New("invalid IP prefix")}
-				}
-				addIP(p.Masked(), r.Action)
-			}
-		case r.Kind == kGeoIP:
-			rs.geoIP = rs.geoIP || r.Value != "private"
-			g, err := geo.LoadIP("", r.Value)
-			if err != nil && skipped != nil && !skipped[s] {
-				return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
-			}
-			if err != nil || g.Inverse {
-				rs.skipped = append(rs.skipped, s) // no geodata, or an inverse entry (not a set of routes)
-				continue
-			}
-			for _, p := range g.Prefixes {
-				if geoMax > 0 && rs.geoIPRoutes >= geoMax {
-					rs.geoIPDropped++
-					continue
-				}
-				if addIP(p.Masked(), r.Action) {
-					rs.geoIPRoutes++
-				}
-			}
-		case r.Kind == kASN:
-			rs.asn = true
-			var prefixes []netip.Prefix
-			err := errNegatedASN
-			if n, neg, _ := parseASNValue(r.Value); !neg {
-				var tab *geomatch.ASNTable
-				if tab, err = geo.ASN(); err == nil {
-					if prefixes = tab.Prefixes(n); len(prefixes) == 0 {
-						err = fmt.Errorf("AS%d: no addresses", n)
-					}
-				}
-			}
-			if err != nil && skipped != nil && !skipped[s] {
-				return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
-			}
-			if err != nil {
-				rs.skipped = append(rs.skipped, s) // no ASN file, no addresses, or a negated entry (not a set of routes)
-				continue
-			}
-			for _, p := range prefixes {
-				if geoMax > 0 && rs.geoIPRoutes >= geoMax {
-					rs.geoIPDropped++
-					continue
-				}
-				if addIP(p.Masked(), r.Action) {
-					rs.geoIPRoutes++
-				}
-			}
-		default:
-			rs.geoSite = rs.geoSite || r.Kind == kGeosite
-			text := r.geo()
-			if missingNames[text] {
-				// A duplicate contributes no matches. Keep the first diagnostic.
-				rs.named = true
-				continue
-			}
-			matcher, err := (geomatch.Compiler{GeoData: geo}).Compile([]string{text})
-			if err != nil {
-				if !errors.Is(err, geomatch.ErrGeoData) || skipped != nil && !skipped[s] {
-					return nil, &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
-				}
-				missingNames[text] = true
-				rs.skipped = append(rs.skipped, s)
-				continue
-			}
-			rs.named = true
-			rs.names = append(rs.names, nameRule{matcher: matcher, action: r.Action})
-		}
+	if err := rs.addRules(parsed, c, geo, fallback && c.PrivatePrefixes != nil, geoMax, skipped); err != nil {
+		return nil, err
 	}
 	slices.Sort(rs.bits4)
 	slices.Sort(rs.bits6)
 	return rs, nil
+}
+
+func geoRouteLimit(limit int) int {
+	if limit == 0 {
+		return DefaultGeoIPRoutes
+	}
+	return limit
+}
+
+func (rs *Rules) addRules(parsed []Rule, c RulesConfig, geo *geomatch.GeoData, privateOverride bool, geoMax int, skipped map[string]bool) error {
+	missingNames := make(map[string]bool)
+	for i, r := range parsed {
+		s := c.Rules[i]
+		switch {
+		case r.Kind == kMatch:
+			rs.names = append(rs.names, nameRule{action: r.Action})
+		case r.Kind == kCIDR:
+			rs.addIP(r.prefix, r.Action)
+		case privateOverride && r.isPrivateGeoIP():
+			if err := rs.addPrivate(c.PrivatePrefixes, r.Action); err != nil {
+				return &FieldError{Field: "PrivatePrefixes", Err: err}
+			}
+		default:
+			strict := skipped != nil && !skipped[s]
+			if err := rs.addGeoRule(geo, r, s, geoMax, strict, missingNames); err != nil {
+				return &FieldError{Field: fmt.Sprintf("Rules[%d]", i), Err: err}
+			}
+		}
+	}
+	return nil
+}
+
+func (rs *Rules) addIP(p netip.Prefix, a Action) bool {
+	for b := 0; b <= p.Bits(); b++ {
+		if _, ok := rs.ip[netip.PrefixFrom(p.Addr(), b).Masked()]; ok {
+			return false // shadowed by an earlier rule
+		}
+	}
+	rs.ip[p] = a
+	bits := &rs.bits4
+	if p.Addr().Is6() {
+		bits = &rs.bits6
+	}
+	if !slices.Contains(*bits, p.Bits()) {
+		*bits = append(*bits, p.Bits())
+	}
+	switch a {
+	case Tunnel:
+		rs.tunnel = append(rs.tunnel, p)
+	case Direct:
+		rs.direct = append(rs.direct, p)
+	case Reject:
+		rs.reject = append(rs.reject, p)
+	}
+	return true
+}
+
+func (rs *Rules) addPrivate(prefixes []netip.Prefix, action Action) error {
+	for _, p := range prefixes {
+		if !p.IsValid() || p.Addr().Is4In6() {
+			return errInvalidPrefix
+		}
+		rs.addIP(p.Masked(), action)
+	}
+	return nil
+}
+
+func (rs *Rules) addGeoRule(geo *geomatch.GeoData, r Rule, original string, limit int, strict bool, missingNames map[string]bool) error {
+	var prefixes []netip.Prefix
+	var err error
+	switch r.Kind {
+	case kGeoIP:
+		rs.geoIP = rs.geoIP || r.Value != "private"
+		g, loadErr := geo.LoadIP("", r.Value)
+		if loadErr == nil && g.Inverse {
+			rs.skipped = append(rs.skipped, original) // an inverse entry is not a set of routes
+			return nil
+		}
+		if loadErr == nil {
+			prefixes = g.Prefixes
+		}
+		err = loadErr
+	case kASN:
+		rs.asn = true
+		prefixes, err = asnPrefixes(geo, r.Value)
+	default:
+		return rs.addNameRule(geo, r, original, strict, missingNames)
+	}
+	if err != nil {
+		if strict {
+			return err
+		}
+		rs.skipped = append(rs.skipped, original)
+		return nil
+	}
+	rs.addGeoPrefixes(prefixes, r.Action, limit)
+	return nil
+}
+
+func (rs *Rules) addGeoPrefixes(prefixes []netip.Prefix, action Action, limit int) {
+	for _, p := range prefixes {
+		if limit > 0 && rs.geoIPRoutes >= limit {
+			rs.geoIPDropped++
+			continue
+		}
+		if rs.addIP(p.Masked(), action) {
+			rs.geoIPRoutes++
+		}
+	}
+}
+
+func asnPrefixes(geo *geomatch.GeoData, value string) ([]netip.Prefix, error) {
+	n, neg, _ := parseASNValue(value)
+	if neg {
+		return nil, errNegatedASN
+	}
+	table, err := geo.ASN()
+	if err != nil {
+		return nil, fmt.Errorf("%w", err)
+	}
+	prefixes := table.Prefixes(n)
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("AS%d: %w", n, errASNAddresses)
+	}
+	return prefixes, nil
+}
+
+func (rs *Rules) addNameRule(geo *geomatch.GeoData, r Rule, original string, strict bool, missing map[string]bool) error {
+	rs.geoSite = rs.geoSite || r.Kind == kGeosite
+	text := r.geo()
+	if missing[text] {
+		// A duplicate contributes no matches. Keep the first diagnostic.
+		rs.named = true
+		return nil
+	}
+	matcher, err := (geomatch.Compiler{GeoData: geo}).Compile([]string{text})
+	if err != nil {
+		if !errors.Is(err, geomatch.ErrGeoData) || strict {
+			return fmt.Errorf("%w", err)
+		}
+		missing[text] = true
+		rs.skipped = append(rs.skipped, original)
+		return nil
+	}
+	rs.named = true
+	rs.names = append(rs.names, nameRule{matcher: matcher, action: r.Action})
+	return nil
 }
 
 func parseRules(texts []string, dnsOff bool) ([]Rule, Errors) {
@@ -339,9 +388,9 @@ func parseRules(texts []string, dnsOff bool) ([]Rule, Errors) {
 		if err == nil {
 			switch {
 			case r.Kind == kMatch && i != len(texts)-1:
-				err = errors.New("MATCH must be the last rule")
+				err = errMatchPosition
 			case dnsOff && r.named():
-				err = errors.New("name rules require real or fake-ip DNS")
+				err = errNamedDNS
 			}
 		}
 		if err != nil {
@@ -378,7 +427,7 @@ func (rs *Rules) Named() bool { return rs.named }
 
 // Name is the action of a DNS name: the first name rule that hits, else
 // MATCH; ok false when neither decides (direct).
-func (rs *Rules) Name(name string) (a Action, ok bool) {
+func (rs *Rules) Name(name string) (Action, bool) {
 	for _, r := range rs.names {
 		if r.matcher == nil || r.matcher.MatchDomain(name) {
 			return r.action, true

@@ -3,6 +3,7 @@ package splitroute
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"time"
@@ -49,7 +50,7 @@ func (m *Engine) startTCP(sc *lifecycle.Scope) error {
 	addr, err := netip.ParseAddrPort(ln.Addr().String())
 	if err != nil || addr.Port() == 0 || !addr.Addr().IsUnspecified() {
 		_ = ln.Close()
-		return fmt.Errorf("splitroute: TCP DNS listener must have a wildcard address and nonzero port")
+		return errTCPListener
 	}
 	server, err := dnsx.Start(dnsx.ServerConfig{Scope: sc, Clock: m.clock, TCP: ln, OnTCPQuery: m.acceptTCP})
 	if err != nil {
@@ -75,7 +76,10 @@ func (m *Engine) stopTCP() error {
 	if server == nil {
 		return nil
 	}
-	return server.Close()
+	if err := server.Close(); err != nil {
+		return fmt.Errorf("%w", err)
+	}
+	return nil
 }
 
 func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
@@ -103,7 +107,7 @@ func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
 			return nil, true
 		}
 		a := flow.owner
-		response := a.answer(q, flow.epoch)
+		response := a.answer(a.sc.Context(), q, flow.epoch)
 		m.mu.Lock()
 		valid := a.responseValidLocked(flow.epoch, response) && m.tcp.reverse[remote] == flow
 		m.mu.Unlock()
@@ -112,6 +116,22 @@ func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
 		}
 		return response.data, true
 	}
+}
+
+const dnsPort = 53
+
+func (a *Attachment) outboundTCPLocked(b []byte, f pkt.Flow, now time.Time) (bool, bool) {
+	if f.Proto != pkt.ProtoTCP {
+		return false, false
+	}
+	m, dst := a.m, f.Dst.Addr()
+	if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) {
+		return true, a.tcpReplyLocked(b, f)
+	}
+	if f.Dst.Port() == dnsPort && (m.viaLocked() != "" || m.set.DNS != DNSOff && dst == m.set.DNSAddr()) {
+		return true, a.tcpRedirectLocked(b, f, now)
+	}
+	return false, false
 }
 
 func (a *Attachment) tcpRedirectLocked(b []byte, f pkt.Flow, now time.Time) bool {
@@ -164,8 +184,9 @@ func (t *tcpState) takePort(f Family) uint16 {
 		t.free[idx] = free[:len(free)-1]
 		return port
 	}
-	n := max(t.next[idx], 1024)
-	if n > 65535 {
+	const firstPeerPort = 1024
+	n := max(t.next[idx], firstPeerPort)
+	if n > math.MaxUint16 {
 		return 0
 	}
 	t.next[idx] = n + 1
