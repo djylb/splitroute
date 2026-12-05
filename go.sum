@@ -6,8 +6,8 @@ github.com/djylb/lifecycle v0.0.0-20261205061916-fa30d6065cf3 h1:QT+UwrylRojyabI
 github.com/djylb/lifecycle v0.0.0-20261205061916-fa30d6065cf3/go.mod h1:nQMGQ9zWU4IpWYQTQNsIwRpua0IkMiYBlxOjjwI3ITI=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
 github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
-github.com/djylb/tunx v0.0.0-20261205085536-54f0cd2e9b72 h1:RC8dF8NdEYyhnlJr+FHZ8Wtvi4Xt8xMnCWUCYX+9lIY=
-github.com/djylb/tunx v0.0.0-20261205085536-54f0cd2e9b72/go.mod h1:VZDNjb4ZgBJpDNrxAdymdlmbRuqbyKf1+p12P22RtSU=
+github.com/djylb/tunx v0.0.0-20261205091215-564799a1e0bd h1:k5fMQ9dI9uq62+7xJQ92b8aB29Hk2BXsh6Kcg1h4lNE=
+github.com/djylb/tunx v0.0.0-20261205091215-564799a1e0bd/go.mod h1:VZDNjb4ZgBJpDNrxAdymdlmbRuqbyKf1+p12P22RtSU=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
