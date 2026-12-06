@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/djylb/lifecycle"
+
 	"github.com/djylb/splitroute"
 )
 
