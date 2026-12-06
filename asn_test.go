@@ -1,7 +1,6 @@
 package splitroute_test
 
 import (
-	"github.com/djylb/splitroute"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -9,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/djylb/geomatch"
+
+	"github.com/djylb/splitroute"
 )
 
 func TestASNRules(t *testing.T) {
@@ -62,7 +63,10 @@ func checkASNLimits(t *testing.T, name string, rules []string) {
 	}
 	// Without a file the rule is skipped.
 	rs, err = splitroute.Compile(splitroute.RulesConfig{Rules: rules[:1]})
-	if err != nil || !rs.Status().NeedsASN || len(rs.Status().Skipped) != 1 {
-		t.Fatalf("no file = %+v, %v", rs.Status(), err)
+	if err != nil {
+		t.Fatalf("no file: %v", err)
+	}
+	if st := rs.Status(); !st.NeedsASN || len(st.Skipped) != 1 {
+		t.Fatalf("no file = %+v", st)
 	}
 }

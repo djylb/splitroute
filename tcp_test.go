@@ -3,7 +3,6 @@ package splitroute_test
 import (
 	"context"
 	"encoding/binary"
-	"github.com/djylb/splitroute"
 	"net"
 	"net/netip"
 	"testing"
@@ -12,6 +11,8 @@ import (
 	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/tunx/pkt"
+
+	"github.com/djylb/splitroute"
 )
 
 type tcpTestPeer struct {

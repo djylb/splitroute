@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/djylb/splitroute"
 	"math"
 	"net"
 	"net/netip"
@@ -19,6 +18,8 @@ import (
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx/pkt"
+
+	"github.com/djylb/splitroute"
 )
 
 var (

@@ -1,13 +1,14 @@
 package splitroute_test
 
 import (
-	"github.com/djylb/splitroute"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djylb/dnsx"
+
+	"github.com/djylb/splitroute"
 )
 
 func TestClampTTL(t *testing.T) {

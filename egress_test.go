@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"github.com/djylb/splitroute"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -16,6 +15,8 @@ import (
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx/pkt"
+
+	"github.com/djylb/splitroute"
 )
 
 var (

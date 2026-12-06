@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"github.com/djylb/splitroute"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/djylb/splitroute"
 )
 
 // Record DNS decisions and projected routes from the reference implementation.

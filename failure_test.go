@@ -3,7 +3,6 @@ package splitroute_test
 import (
 	"context"
 	"errors"
-	"github.com/djylb/splitroute"
 	"net/netip"
 	"slices"
 	"testing"
@@ -12,6 +11,8 @@ import (
 	"github.com/djylb/dnsx"
 	"github.com/djylb/lifecycle"
 	"github.com/djylb/tunx/pkt"
+
+	"github.com/djylb/splitroute"
 )
 
 func TestDetachedDNSCannotInstallMapping(t *testing.T) {
