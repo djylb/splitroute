@@ -477,6 +477,7 @@ func (m *Engine) applyLocked(s Settings, skipped map[string]bool) error {
 	}
 	m.pool = pool
 	s.Include, s.Exclude, s.Rules = slices.Clone(s.Include), slices.Clone(s.Exclude), slices.Clone(s.Rules)
+	s.DNSListen = cloneDNSEndpoints(s.DNSListen)
 	m.set, m.rules = s, rs
 	m.invalidateLocked()
 	m.reselectLocked()
@@ -688,17 +689,24 @@ func (m *Engine) basePlanLocked() Plan {
 		ip := peer.Addr()
 		p.Exclude = append(p.Exclude, netip.PrefixFrom(ip, ip.BitLen()))
 	}
-	if s.DNS != DNSOff {
-		p.DNS = []netip.Addr{s.DNSAddr()}
+	var fake netip.Prefix
+	if s.DNS == DNSFakeIP {
+		fake = s.Prefix()
+		p.Extra = append(p.Extra, fake)
 	}
-	switch s.DNS {
-	case DNSOff:
-		// No capture address and no extra route.
-	case DNSFakeIP:
-		p.Extra = append(p.Extra, s.Prefix())
-	case DNSReal:
-		d := s.DNSAddr()
-		p.Extra = append(p.Extra, netip.PrefixFrom(d, d.BitLen()))
+	if endpoints := s.dnsEndpoints(); len(endpoints) != 0 {
+		seen := make(map[netip.Addr]bool, len(endpoints))
+		for _, endpoint := range endpoints {
+			ip := endpoint.Addr()
+			if seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			p.DNS = append(p.DNS, ip)
+			if !fake.Contains(ip) {
+				p.Extra = append(p.Extra, netip.PrefixFrom(ip, ip.BitLen()))
+			}
+		}
 	}
 	p.Extra = m.tcpRoutesLocked(p.Extra)
 	return p
@@ -955,7 +963,7 @@ func (a *Attachment) injectPacket(b []byte, epoch uint64) {
 	}
 }
 
-// Outbound answers DNS queries to the DNS address, translates fake
+// Outbound intercepts DNS traffic, translates fake
 // addresses to the exit side's and drops reject ranges and unknown fake
 // addresses.
 func (a *Attachment) Outbound(b []byte) Verdict {
@@ -1004,14 +1012,14 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 // outboundExitLocked releases the engine lock before returning.
 func (a *Attachment) outboundExitLocked(b []byte, f pkt.Flow, now time.Time) Verdict {
 	m := a.m
+	if f.Proto == pkt.ProtoUDP && m.capturesDNSLocked(f.Dst) {
+		epoch := m.epoch
+		m.mu.Unlock()
+		a.answerAsync(b, epoch)
+		return Drop
+	}
 	if m.viaLocked() != "" {
-		// Exit policy captures every DNS query and blocks unverified families.
-		if f.Proto == pkt.ProtoUDP && f.Dst.Port() == dnsPort {
-			epoch := m.epoch
-			m.mu.Unlock()
-			a.answerAsync(b, epoch)
-			return Drop
-		}
+		// Exit policy blocks unverified families.
 		if !a.routedLocked(family(f.Dst.Addr().Is6()), now) {
 			epoch := m.epoch
 			m.mu.Unlock()
@@ -1020,6 +1028,19 @@ func (a *Attachment) outboundExitLocked(b []byte, f pkt.Flow, now time.Time) Ver
 		}
 	}
 	return a.outboundPolicyLocked(b, f, now)
+}
+
+func (m *Engine) capturesDNSLocked(dst netip.AddrPort) bool {
+	if dst.Port() == dnsPort && m.viaLocked() != "" {
+		return true
+	}
+	if m.set.DNS == DNSOff {
+		return false
+	}
+	if len(m.set.DNSListen) == 0 {
+		return dst == m.set.defaultDNSEndpoint()
+	}
+	return slices.Contains(m.set.DNSListen, dst)
 }
 
 func (a *Attachment) injectUnreachable(b []byte, epoch uint64) {
@@ -1033,15 +1054,11 @@ func (a *Attachment) injectUnreachable(b []byte, epoch uint64) {
 // outboundPolicyLocked releases the engine lock before returning.
 func (a *Attachment) outboundPolicyLocked(b []byte, f pkt.Flow, now time.Time) Verdict {
 	m, dst := a.m, f.Dst.Addr()
-	if m.set.DNS != DNSOff && dst == m.set.DNSAddr() {
-		epoch := m.epoch
-		m.mu.Unlock()
-		if f.Proto == pkt.ProtoUDP && f.Dst.Port() == dnsPort {
-			a.answerAsync(b, epoch)
-		}
+	defer m.mu.Unlock()
+	// The default DNS address has always been reserved for interception.
+	if m.set.DNS != DNSOff && len(m.set.DNSListen) == 0 && dst == m.set.DNSAddr() {
 		return Drop
 	}
-	defer m.mu.Unlock()
 	if m.pool != nil && m.pool.pool.Contains(dst) {
 		return a.translateFakeLocked(b, f, now)
 	}

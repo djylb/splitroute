@@ -288,8 +288,14 @@ func (h *harness) ask(t *testing.T, name string, typ dnsx.Type) (dnsx.RCode, []n
 
 func (h *harness) askWire(t *testing.T, name string, typ dnsx.Type) []byte {
 	t.Helper()
-	if v := h.a.Outbound(query(name, typ)); v != splitroute.Drop {
-		t.Fatal("DNS question passed to the channel")
+	return h.askEndpoint(t, netip.MustParseAddrPort("10.8.0.2:5353"),
+		netip.MustParseAddrPort("198.18.0.1:53"), dnsQuery(name, typ))
+}
+
+func (h *harness) askEndpoint(t *testing.T, from, to netip.AddrPort, q []byte) []byte {
+	t.Helper()
+	if v := h.a.Outbound(pkt.UDPPacket(from, to, q)); v != splitroute.Drop {
+		t.Fatalf("DNS query to %v passed to the channel", to)
 	}
 	var b []byte
 	select {
@@ -298,10 +304,14 @@ func (h *harness) askWire(t *testing.T, name string, typ dnsx.Type) []byte {
 		t.Fatal("no answer")
 	}
 	src, dst, payload, ok := pkt.UDPPayload(b)
-	if !ok || src != netip.MustParseAddrPort("198.18.0.1:53") || dst != netip.MustParseAddrPort("10.8.0.2:5353") {
-		t.Fatalf("answer from %v to %v", src, dst)
+	if !ok || src != to || dst != from {
+		t.Fatalf("answer from %v to %v, want %v to %v", src, dst, to, from)
 	}
-	checkSums(t, b)
+	if from.Addr().Is4() {
+		checkSums(t, b)
+	} else if pkt.Checksum(b[40:], pkt.Pseudo6(src.Addr(), dst.Addr(), pkt.ProtoUDP, len(b)-40)) != 0 {
+		t.Fatal("UDP IPv6 checksum")
+	}
 	return payload
 }
 
@@ -337,10 +347,14 @@ func checkSums(t *testing.T, pkt []byte) {
 
 // tcp is a TCP SYN from src to dst with a valid checksum.
 func tcp(src, dst netip.AddrPort) []byte {
+	return tcp4Segment(src, dst, 0x02)
+}
+
+func tcp4Segment(src, dst netip.AddrPort, flags byte) []byte {
 	var seg [20]byte
 	binary.BigEndian.PutUint16(seg[0:], src.Port())
 	binary.BigEndian.PutUint16(seg[2:], dst.Port())
-	seg[12], seg[13] = 5<<4, 0x02
+	seg[12], seg[13] = 5<<4, flags
 	const headerLen = 20
 	p := pkt.UDPPacket(src, dst, nil)[:headerLen] // an IPv4 header to fill in
 	p = append(p[:headerLen:headerLen], seg[:]...)
@@ -627,6 +641,112 @@ func TestPolicyValidationErrors(t *testing.T) {
 	rule, err := splitroute.ParseRule("IP-CIDR,192.0.2.1/24,reject")
 	if err != nil || rule.Action != splitroute.Reject {
 		t.Fatalf("rule = %+v, %v", rule, err)
+	}
+}
+
+func TestDNSListenValidation(t *testing.T) {
+	t.Parallel()
+	parse := netip.MustParseAddrPort
+	policy := splitroute.Settings{
+		DNS: splitroute.DNSFakeIP, Pool: pfx("198.19.0.3/29"),
+		DNSListen: []netip.AddrPort{
+			parse("198.19.0.1:5353"),
+			parse("[::ffff:198.19.0.1]:5353"),
+			{},
+			parse("192.0.2.1:0"),
+			parse("0.0.0.0:53"),
+			parse("[ff02::1]:53"),
+			parse("255.255.255.255:53"),
+			parse("[fe80::1%eth0]:53"),
+			parse("198.19.0.0:53"),
+			parse("[::ffff:198.19.0.2]:53"),
+			parse("198.19.0.7:53"),
+		},
+	}
+	var invalid splitroute.Errors
+	err := policy.Validate()
+	if !errors.As(err, &invalid) || !errors.Is(err, splitroute.ErrInvalid) || len(invalid) != len(policy.DNSListen)-1 {
+		t.Fatalf("DNSListen errors = %v", err)
+	}
+	for i, field := range invalid {
+		if want := fmt.Sprintf("DNSListen[%d]", i+1); field.Field != want {
+			t.Fatalf("error field %q, want %q", field.Field, want)
+		}
+	}
+}
+
+func TestDNSListenUDPEndpoints(t *testing.T) {
+	t.Parallel()
+	parse := netip.MustParseAddrPort
+	want := []netip.AddrPort{
+		parse("198.18.0.1:5353"), parse("192.0.2.53:54"),
+		parse("[2001:db8::53]:15353"), parse("192.0.2.53:5353"),
+	}
+	configured := slices.Clone(want)
+	configured[1] = parse("[::ffff:192.0.2.53]:54")
+	policy := splitroute.Settings{DNS: splitroute.DNSFakeIP, DNSListen: configured}
+	if got := policy.DNSEndpoints(); !slices.Equal(got, want) {
+		t.Fatalf("effective endpoints = %v, want %v", got, want)
+	}
+	h := newHarness(t, policy, nil)
+	configured[1] = netip.AddrPort{}
+	h.m.Settings().DNSListen[0] = netip.AddrPort{}
+	h.m.Settings().DNSEndpoints()[2] = netip.AddrPort{}
+	h.a.Plan().DNS[0] = netip.Addr{}
+	plan := h.a.Plan()
+	if !slices.Equal(plan.DNS, []netip.Addr{want[0].Addr(), want[1].Addr(), want[2].Addr()}) ||
+		!slices.Equal(plan.Extra, []netip.Prefix{policy.Prefix(), pfx("192.0.2.53/32"), pfx("2001:db8::53/128")}) {
+		t.Fatalf("DNS plan addresses = %v, extra = %v", plan.DNS, plan.Extra)
+	}
+	from4, from6 := parse("10.8.0.2:5353"), parse("[fd00::2]:5353")
+	for _, endpoint := range want {
+		from := from4
+		if endpoint.Addr().Is6() {
+			from = from6
+		}
+		wire := h.askEndpoint(t, from, endpoint, dnsQuery(directName, dnsx.TypeA))
+		if code, ips, ok := dnsAnswers(wire); !ok || code != dnsx.RCodeOK || !slices.Equal(ips, []netip.Addr{addr("192.0.2.1")}) {
+			t.Fatalf("DNS answer from %v = %v, %v", endpoint, ips, code)
+		}
+	}
+	for _, endpoint := range []netip.AddrPort{parse("192.0.2.53:53"), parse("192.0.2.54:54")} {
+		if got := h.a.Outbound(pkt.UDPPacket(from4, endpoint, dnsQuery(directName, dnsx.TypeA))); got != splitroute.Pass {
+			t.Fatalf("unconfigured endpoint %v: %v", endpoint, got)
+		}
+	}
+}
+
+func TestDNSListenReload(t *testing.T) {
+	t.Parallel()
+	from := netip.MustParseAddrPort("10.8.0.2:5353")
+	old := netip.MustParseAddrPort("192.0.2.53:5353")
+	next := netip.MustParseAddrPort("192.0.2.53:5354")
+	policy := splitroute.Settings{DNS: splitroute.DNSReal, DNSListen: []netip.AddrPort{old}}
+	h := newHarness(t, policy, nil)
+	policy.DNSListen[0] = netip.AddrPortFrom(next.Addr(), 0)
+	if err := h.m.SetPolicy(policy); !errors.Is(err, splitroute.ErrInvalid) || h.m.Settings().DNSEndpoints()[0] != old {
+		t.Fatalf("invalid reload: %v, policy %v", err, h.m.Settings().DNSEndpoints())
+	}
+	policy.DNSListen[0] = next
+	if err := h.m.SetPolicy(policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.DNSListen[0] = old
+	q := dnsQuery(directName, dnsx.TypeA)
+	if got := h.a.Outbound(pkt.UDPPacket(from, old, q)); got != splitroute.Pass {
+		t.Fatalf("removed endpoint verdict = %v", got)
+	}
+	h.askEndpoint(t, from, next, q)
+	policy.DNS = splitroute.DNSOff
+	policy.DNSListen[0] = next
+	if err := h.m.SetPolicy(policy); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.a.Plan().DNS) != 0 || len(h.a.Plan().Extra) != 0 || len(h.m.Settings().DNSEndpoints()) != 0 {
+		t.Fatalf("DNSOff plan = %+v, endpoints = %v", h.a.Plan(), h.m.Settings().DNSEndpoints())
+	}
+	if got := h.a.Outbound(pkt.UDPPacket(from, next, q)); got != splitroute.Pass {
+		t.Fatalf("DNSOff endpoint verdict = %v", got)
 	}
 }
 

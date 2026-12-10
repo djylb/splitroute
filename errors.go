@@ -75,4 +75,8 @@ var (
 	errASNAddresses      = errors.New("no addresses")
 	errMatchPosition     = errors.New("MATCH must be the last rule")
 	errNamedDNS          = errors.New("name rules require real or fake-ip DNS")
+
+	errDNSEndpoint          = errors.New("want an unzoned unicast address and nonzero port")
+	errDNSPoolEndpoint      = errors.New("only the first usable address in the pool can serve DNS")
+	errDuplicateDNSEndpoint = errors.New("duplicate DNS endpoint")
 )

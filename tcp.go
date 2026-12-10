@@ -118,17 +118,18 @@ func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
 	}
 }
 
-const dnsPort = 53
-
 func (a *Attachment) outboundTCPLocked(b []byte, f pkt.Flow, now time.Time) (bool, bool) {
 	if f.Proto != pkt.ProtoTCP {
 		return false, false
 	}
 	m, dst := a.m, f.Dst.Addr()
-	if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) {
+	capture := m.capturesDNSLocked(f.Dst)
+	// A configured endpoint can share the synthetic peer address.
+	if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) &&
+		(!capture || m.tcp.reverse[f.Dst] != nil) {
 		return true, a.tcpReplyLocked(b, f)
 	}
-	if f.Dst.Port() == dnsPort && (m.viaLocked() != "" || m.set.DNS != DNSOff && dst == m.set.DNSAddr()) {
+	if capture {
 		return true, a.tcpRedirectLocked(b, f, now)
 	}
 	return false, false

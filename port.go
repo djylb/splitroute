@@ -10,6 +10,7 @@ import (
 // Plan describes device routes and DNS servers. Transport peers must be
 // excluded from device routes and permitted by the egress guard. Generation
 // is zero for an unselected attachment, which must withdraw its plan routes.
+// DNS contains the unique addresses from Settings.DNSEndpoints in first-use order.
 type Plan struct {
 	Include        []netip.Prefix
 	Exclude        []netip.Prefix

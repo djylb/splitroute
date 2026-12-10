@@ -7,6 +7,11 @@ DNS replies for tunneled destinations wait for route readback.
 
 - `Compile` parses domain, CIDR, geodata and catch-all rules.
 - `New`, `Start` and `SetPolicy` manage a policy over its lifetime.
+- Set `Settings.DNSListen` to the IP and port pairs that accept TCP and UDP
+  DNS queries. An empty list selects port 53 on the first usable pool address.
+  `Settings.DNSEndpoints()` returns the effective list. `Plan.DNS` lists each
+  address once for device configuration. Check address availability on the
+  host before applying the policy.
 - `Attach` connects a port with packet injection, remote resolution and
   live route receipts. Apply the current `Plan` on each `Watch` callback.
   Use `Ack` to report its generation per family after device readback.
