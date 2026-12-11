@@ -139,9 +139,6 @@ type ResolveFunc func(context.Context, string) ([]netip.Addr, time.Duration, err
 // that leave them intact. Publish loss as soon as a verified route is lost.
 // Engine state locks are released before invoking the callbacks below.
 type Port struct {
-	Claims Claims
-	// Declaration is the host name used with SetOrder. If empty, Name is used.
-	Declaration string
 	// OnForward sends translated IP packets that entered through another port.
 	// It must enqueue or send promptly and borrow the packet only for the call.
 	OnForward func([]byte)
@@ -155,8 +152,11 @@ type Port struct {
 	// OnLoop reports route withdrawal from an attachment worker.
 	// It must return promptly and must not wait for the attachment to close.
 	OnLoop func(error)
-	Name   string
-	ID     int64
+	// Declaration is the host name used with SetOrder. If empty, Name is used.
+	Declaration string
+	Name        string
+	Claims      Claims
+	ID          int64
 }
 
 // Claims are a port's local includes and its authorized prefixes and DNS suffixes.

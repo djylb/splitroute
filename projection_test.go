@@ -16,8 +16,8 @@ import (
 
 // exitMatcher binds names and prefixes to ports by rule.
 type exitMatcher struct {
-	hostMatcher
 	bound map[string][]netip.Prefix
+	hostMatcher
 }
 
 func (m exitMatcher) ExitPrefixes() map[string][]netip.Prefix { return m.bound }

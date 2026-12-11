@@ -163,8 +163,8 @@ type connKey struct {
 }
 
 type fakePacket struct {
-	data  []byte
 	flow  *connVal
+	data  []byte
 	epoch uint64
 }
 
@@ -188,16 +188,16 @@ func (a *Attachment) forwardLoop(ctx context.Context) error {
 }
 
 type connVal struct {
+	used         time.Time
 	ingress      *Attachment
 	entry        *fakeEntry
 	key, reverse connKey
-	used         time.Time
 }
 
 type hostRoute struct {
+	until      time.Time
 	owner      *Attachment
 	name       string
-	until      time.Time
 	generation uint64
 	floor      uint64 // base route generation in which the DNS association was made
 }
@@ -524,9 +524,9 @@ func prepareMatcher(matcher Matcher) (policyMatch, error) {
 	reject := slices.Clone(matcher.Prefixes(Reject))
 	direct := slices.Clone(matcher.Prefixes(Direct))
 	for _, group := range []struct {
-		action   Action
 		prefixes []netip.Prefix
-	}{{Tunnel, tunnel}, {Reject, reject}, {Direct, direct}} {
+		action   Action
+	}{{tunnel, Tunnel}, {reject, Reject}, {direct, Direct}} {
 		for i, p := range group.prefixes {
 			if !p.IsValid() || p.Addr().Is4In6() {
 				return policyMatch{}, &FieldError{Field: fmt.Sprintf("Matcher.Prefixes(%s)[%d]", group.action, i), Err: errInvalidPrefix}
@@ -1003,15 +1003,15 @@ type Attachment struct {
 	forwarding chan fakePacket
 	sc         *lifecycle.Scope
 	acked      chan struct{} // closed when applied advances
+	claims     Claims
 	end        Port
 	receipts   [2]routeReadback // guarded by the engine state lock
-	attempted  atomic.Uint64    // latest generation processed by the device watcher
+	plan       Plan
+	routeFloor [2]uint64
+	attempted  atomic.Uint64 // latest generation processed by the device watcher
 	ack        sync.Mutex
 	looped     atomic.Bool
 	attached   bool // guarded by the engine lock
-	plan       Plan
-	claims     Claims
-	routeFloor [2]uint64
 }
 
 // Plan returns a copy of the current routing plan.
@@ -1534,10 +1534,10 @@ func (a *Attachment) saveFakeAsync(p *fakePool, want netip.Addr) {
 
 type dnsResponse struct {
 	owner      *Attachment
-	data       []byte
-	hosts      []netip.Addr
 	fake       *fakeEntry
 	name       string
+	data       []byte
+	hosts      []netip.Addr
 	generation uint64
 	family     Family
 }
@@ -1600,12 +1600,12 @@ type dnsBinding struct {
 
 type dnsPolicy struct {
 	matcher  Matcher
+	binding  dnsBinding
 	epoch    uint64
 	mode     DNSMode
 	exit     bool
 	external bool
 	claimed  bool
-	binding  dnsBinding
 }
 
 func (p dnsPolicy) match(name string, ip netip.Addr) Decision {

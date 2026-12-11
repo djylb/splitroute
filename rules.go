@@ -43,8 +43,8 @@ func (a Action) String() string {
 // use the mapped destination IP. Routed real DNS addresses carry any
 // unambiguous DNS name associated with the route.
 type MatchInput struct {
-	Domain   string
 	IP       netip.Addr
+	Domain   string
 	Port     uint16
 	Protocol uint8
 	DNS      bool
