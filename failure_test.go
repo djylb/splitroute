@@ -72,8 +72,8 @@ func TestInjectedMatcherOwnership(t *testing.T) {
 	if second.i.Plan().Generation != 0 || other.i.Plan().Generation != 0 {
 		t.Fatal("standby got a physical plan")
 	}
-	if code, _ := askInjectedEnd(t, first, "other.example"); code != dnsx.RCodeRefused {
-		t.Fatalf("DNS used an unselected logical exit: %v", code)
+	if code, ips := askInjectedEnd(t, first, "other.example"); code == 0 || len(ips) != 0 {
+		t.Fatalf("DNS answered before the bound exit read its routes back: %v %v", code, ips)
 	}
 	expected := addr("198.18.0.2")
 	if code, ips := askInjectedEnd(t, first, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{expected}) {
@@ -101,7 +101,7 @@ func checkInjectedWithdrawal(t *testing.T, m *splitroute.Engine, end *exitEnd, f
 		t.Fatalf("DNS used a revoked exit: %v", code)
 	}
 	end.verify(true)
-	if real, _ := splitroute.FakeMappingForTest(m, databaseName); real.IsValid() || end.i.Outbound(flow(443)) != splitroute.Drop {
+	if mapped, _ := splitroute.FakeMappingForTest(m, databaseName); mapped.IsValid() || end.i.Outbound(flow(443)) != splitroute.Drop {
 		t.Fatal("fresh receipt revived an old mapping")
 	}
 	if code, ips := askInjectedEnd(t, end, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{fake}) {
@@ -175,7 +175,7 @@ func TestInjectedMatcherReloadDuringFlow(t *testing.T) {
 	}
 	loaded := make(chan error, 1)
 	go func() {
-		loaded <- h.m.SetPolicy(splitroute.Settings{DNS: splitroute.DNSFakeIP, Rules: []string{"MATCH,reject"}})
+		loaded <- h.m.SetPolicy(splitroute.Settings{DNS: splitroute.DNSFakeIP, Rules: []string{rejectAll}})
 	}()
 	select {
 	case err := <-loaded:

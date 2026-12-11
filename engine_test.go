@@ -35,6 +35,7 @@ const (
 	corpTunnelRule  = "DOMAIN-SUFFIX,corp.lan,tunnel"
 	matchTunnelRule = "MATCH,tunnel"
 	matchDirectRule = "MATCH,direct"
+	rejectAll       = "MATCH,reject"
 	directName      = "direct.example"
 	databaseName    = "db.corp.lan"
 )
@@ -499,10 +500,11 @@ func TestInjectedMatcherDNSAndOutbound(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		mode splitroute.DNSMode
-	}{{"real", splitroute.DNSReal}, {"fake", splitroute.DNSFakeIP}} {
+	}{{"realIP", splitroute.DNSReal}, {"fake", splitroute.DNSFakeIP}} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			const port = 8443
-			real := addr("10.1.2.3")
+			realIP := addr("10.1.2.3")
 			calls := make(chan splitroute.MatchInput, 8)
 			matcher := hostMatcher{
 				tunnel: []netip.Prefix{pfx("10.50.0.0/16")},
@@ -522,14 +524,14 @@ func TestInjectedMatcherDNSAndOutbound(t *testing.T) {
 					calls <- in
 					d := splitroute.Decision{Action: splitroute.Tunnel, Exit: officePort}
 					if in.DNS {
-						if in.IP.IsValid() && in.IP != real {
+						if in.IP.IsValid() && in.IP != realIP {
 							return splitroute.Decision{Action: splitroute.Reject}, true
 						}
 						if test.mode == splitroute.DNSFakeIP {
 							return splitroute.Decision{}, false // port-based rule cannot match DNS
 						}
 						d.Deferred = true
-					} else if in.IP != real || in.Port != port || in.Protocol != pkt.ProtoTCP {
+					} else if in.IP != realIP || in.Port != port || in.Protocol != pkt.ProtoTCP {
 						return splitroute.Decision{Action: splitroute.Reject}, true
 					}
 					return d, true
@@ -546,19 +548,19 @@ func TestInjectedMatcherDNSAndOutbound(t *testing.T) {
 				t.Fatalf("direct DNS answer: %v %v", code, addresses)
 			}
 			code, addresses := h.ask(t, databaseName, dnsx.TypeA)
-			dst := real
+			dst := realIP
 			if test.mode == splitroute.DNSFakeIP {
 				dst = addr("198.18.0.2")
 			}
 			if code != 0 || !slices.Equal(addresses, []netip.Addr{dst}) || <-h.asked != databaseName {
 				t.Fatalf("protected DNS answer: %v %v", code, addresses)
 			}
-			for _, expected := range []netip.Addr{{}, real} {
+			for _, expected := range []netip.Addr{{}, realIP} {
 				if got := <-calls; got != (splitroute.MatchInput{Domain: databaseName, DNS: true, IP: expected}) {
 					t.Fatalf("DNS attributes: %+v", got)
 				}
 			}
-			checkInjectedFlows(t, h.a, dst, real, port, calls)
+			checkInjectedFlows(t, h.a, dst, realIP, port, calls)
 			if test.mode == splitroute.DNSReal {
 				if code, ips := h.ask(t, databaseName, dnsx.TypeAAAA); code != dnsx.RCodeNXDomain || len(ips) != 0 {
 					t.Fatalf("resolved IP evaded a DNS rule: %v %v", code, ips)
@@ -568,7 +570,7 @@ func TestInjectedMatcherDNSAndOutbound(t *testing.T) {
 	}
 }
 
-func checkInjectedFlows(t *testing.T, a *splitroute.Attachment, dst, real netip.Addr, port uint16, calls <-chan splitroute.MatchInput) {
+func checkInjectedFlows(t *testing.T, a *splitroute.Attachment, dst, realIP netip.Addr, port uint16, calls <-chan splitroute.MatchInput) {
 	t.Helper()
 	src := netip.MustParseAddrPort("10.8.0.2:40000")
 	target := netip.AddrPortFrom(dst, port)
@@ -576,11 +578,11 @@ func checkInjectedFlows(t *testing.T, a *splitroute.Attachment, dst, real netip.
 	if a.Outbound(allowed) != splitroute.Pass {
 		t.Fatal("matching flow was rejected")
 	}
-	if flow, ok := pkt.FlowOf(allowed); !ok || flow.Dst != netip.AddrPortFrom(real, port) {
+	if flow, ok := pkt.FlowOf(allowed); !ok || flow.Dst != netip.AddrPortFrom(realIP, port) {
 		t.Fatalf("allowed destination = %v", flow.Dst)
 	}
 	checkSums(t, allowed)
-	if got := <-calls; got != (splitroute.MatchInput{Domain: databaseName, IP: real, Port: port, Protocol: pkt.ProtoTCP}) {
+	if got := <-calls; got != (splitroute.MatchInput{Domain: databaseName, IP: realIP, Port: port, Protocol: pkt.ProtoTCP}) {
 		t.Fatalf("flow attributes: %+v", got)
 	}
 	for _, b := range [][]byte{tcp(src, netip.AddrPortFrom(dst, 80)), pkt.UDPPacket(src, target, nil)} {

@@ -75,7 +75,8 @@ type Config struct {
 	PrivatePrefixes []netip.Prefix
 	Policy          Settings
 	MaxInflight     int
-	MaxHostRoutes   int
+	// MaxHostRoutes caps the real-mode host routes of all ports together.
+	MaxHostRoutes int
 }
 
 // StartOptions restore state before host routing is enabled.
@@ -156,8 +157,9 @@ type connVal struct {
 }
 
 type hostRoute struct {
-	name       string
 	until      time.Time
+	owner      *Attachment // nil: the selected port; else the port the decision named
+	name       string
 	generation uint64
 	floor      uint64 // base route generation in which the DNS association was made
 }
@@ -479,9 +481,9 @@ func prepareMatcher(matcher Matcher) (policyMatch, error) {
 	reject := slices.Clone(matcher.Prefixes(Reject))
 	direct := slices.Clone(matcher.Prefixes(Direct))
 	for _, group := range []struct {
-		action   Action
 		prefixes []netip.Prefix
-	}{{Tunnel, tunnel}, {Reject, reject}, {Direct, direct}} {
+		action   Action
+	}{{tunnel, Tunnel}, {reject, Reject}, {direct, Direct}} {
 		for i, p := range group.prefixes {
 			if !p.IsValid() || p.Addr().Is4In6() {
 				return policyMatch{}, &FieldError{Field: fmt.Sprintf("Matcher.Prefixes(%s)[%d]", group.action, i), Err: errInvalidPrefix}
@@ -782,21 +784,30 @@ func (m *Engine) tcpRoutesLocked(extra []netip.Prefix) []netip.Prefix {
 func (m *Engine) plan(a *Attachment) Plan {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if a != m.cur || a.sc.Context().Err() != nil || a.looped.Load() {
+	if a.sc.Context().Err() != nil || a.looped.Load() {
 		return Plan{}
 	}
-	p := m.base
-	p.Generation = m.gen
-	p.Include, p.Exclude, p.DNS = slices.Clone(p.Include), slices.Clone(p.Exclude), slices.Clone(p.DNS)
-	p.Extra, p.TransportPeers = slices.Clone(p.Extra), slices.Clone(p.TransportPeers)
-	for _, addr := range slices.SortedFunc(maps.Keys(m.hosts), netip.Addr.Compare) {
-		p.Extra = append(p.Extra, netip.PrefixFrom(addr, addr.BitLen()))
+	var p Plan
+	if a == m.cur {
+		p = m.base
+		p.Include, p.Exclude, p.DNS = slices.Clone(p.Include), slices.Clone(p.Exclude), slices.Clone(p.DNS)
+		p.Extra, p.TransportPeers = slices.Clone(p.Extra), slices.Clone(p.TransportPeers)
 	}
+	for _, addr := range slices.SortedFunc(maps.Keys(m.hosts), netip.Addr.Compare) {
+		if owner := m.hosts[addr].owner; owner == a || owner == nil && a == m.cur {
+			p.Extra = append(p.Extra, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	if a != m.cur && len(p.Extra) == 0 {
+		return Plan{}
+	}
+	p.Generation = m.gen
 	return p
 }
 
-// Attach connects a device to the engine. Only the selected port gets
-// a routing plan. The attachment's workers run in a child of sc.
+// Attach connects a device to the engine. The selected port gets the
+// routing plan. Another port's plan projects only the host routes of
+// names whose Decision binds that port as Exit. The attachment's workers run in a child of sc.
 func (m *Engine) Attach(sc *lifecycle.Scope, end Port) (*Attachment, error) {
 	if sc == nil {
 		return nil, &FieldError{Field: "Scope", Err: errRequired}
@@ -841,6 +852,11 @@ func (a *Attachment) unregister() {
 	m.mu.Lock()
 	if slices.Contains(m.ends, a) {
 		m.ends = slices.DeleteFunc(m.ends, func(x *Attachment) bool { return x == a })
+		n := len(m.hosts)
+		maps.DeleteFunc(m.hosts, func(_ netip.Addr, h hostRoute) bool { return h.owner == a })
+		if len(m.hosts) != n {
+			m.changedLocked()
+		}
 		m.reselectLocked()
 	}
 	m.mu.Unlock()
@@ -878,7 +894,9 @@ type Attachment struct {
 	owned      bool // has held the physical plan, guarded by the engine lock
 }
 
-// Plan returns a copy of the current routing plan.
+// Plan returns a copy of the current routing plan: the full plan of the
+// selected port, or the projection of the host routes bound to another
+// port. A zero Generation means nothing is routed into the device.
 func (a *Attachment) Plan() Plan { return a.m.plan(a) }
 
 // Watch calls changed now and after each plan change until ctx ends.
@@ -911,6 +929,7 @@ type routeReadback struct {
 // observations of each family at the device. An older verified generation
 // cannot overwrite a newer one, and a zero generation withdraws verification
 // immediately. Reports for future generations and detached ports are ignored.
+// Every attached port acknowledges its own plan, the projection included.
 // With an injected Matcher, a withdrawal requires readback of a new plan.
 func (a *Attachment) Ack(f Family, receipt RouteReceipt) {
 	if f != IPv4 && f != IPv6 {
@@ -926,7 +945,7 @@ func (a *Attachment) Ack(f Family, receipt RouteReceipt) {
 	idx := familyIndex(f)
 	state := &a.receipts[idx]
 	if receipt.Generation != 0 {
-		if a != m.cur || receipt.Generation < state.latest || receipt.Generation < m.routeFloor[idx] {
+		if receipt.Generation < state.latest || a == m.cur && receipt.Generation < m.routeFloor[idx] {
 			return
 		}
 		state.latest = receipt.Generation
@@ -1053,6 +1072,9 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 		m.mu.Unlock()
 		return Drop
 	}
+	if h, ok := m.hosts[dst]; ok && h.owner == a && a != m.cur {
+		return a.outboundOwnedLocked(f, h, now)
+	}
 	if a != m.cur || a.sc.Context().Err() != nil {
 		block := m.set.Matcher != nil && a.owned || m.viaLocked() != "" && a.end.Name == m.viaLocked()
 		m.mu.Unlock()
@@ -1075,6 +1097,31 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 		return Drop
 	}
 	return a.outboundExitLocked(b, f, now)
+}
+
+// outboundOwnedLocked passes a packet to a host route of a's projection
+// when the route is read back and the policy still binds its destination
+// to a. It releases the engine lock before returning.
+func (a *Attachment) outboundOwnedLocked(f pkt.Flow, h hostRoute, now time.Time) Verdict {
+	m, dst := a.m, f.Dst.Addr()
+	fam := family(dst.Is6())
+	if a.sc.Context().Err() != nil || !a.ownsLocked(h, fam, now) || a.isPeerLocked(dst) {
+		m.mu.Unlock()
+		return Drop
+	}
+	matcher := m.rules.matcher
+	m.mu.Unlock()
+	d, ok := matcher.Match(MatchInput{IP: dst, Port: f.Dst.Port(), Protocol: f.Proto, Domain: h.name})
+	if !ok || d.Exit != a.end.Name || d.Action != Tunnel || d.Deferred {
+		return Drop
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.hosts[dst]
+	if !ok || cur.generation != h.generation || cur.name != h.name || !a.ownsLocked(cur, fam, m.clock.Now()) {
+		return Drop
+	}
+	return Pass
 }
 
 // outboundExitLocked releases the engine lock before returning.
@@ -1190,16 +1237,16 @@ func (a *Attachment) packetDestinationLocked(f pkt.Flow, now time.Time, in *Matc
 	return entry, hostRoute{}
 }
 
-func (a *Attachment) translateFakeLocked(b []byte, f pkt.Flow, e *fakeEntry, real netip.Addr, now time.Time) Verdict {
+func (a *Attachment) translateFakeLocked(b []byte, f pkt.Flow, e *fakeEntry, realIP netip.Addr, now time.Time) Verdict {
 	m, dst := a.m, f.Dst.Addr()
 	original := connKey{proto: f.Proto, local: f.Src, remote: f.Dst}
 	v := m.forward[original]
 	if v == nil {
-		k := connKey{proto: f.Proto, local: f.Src, remote: netip.AddrPortFrom(real, f.Dst.Port())}
+		k := connKey{proto: f.Proto, local: f.Src, remote: netip.AddrPortFrom(realIP, f.Dst.Port())}
 		if m.conns[k] != nil {
 			return Drop
 		}
-		v = &connVal{fake: dst, real: real, used: now}
+		v = &connVal{fake: dst, real: realIP, used: now}
 		m.conns[k], m.forward[original] = v, v
 		e.flows++
 	}
@@ -1307,10 +1354,11 @@ func (a *Attachment) saveFakeAsync(p *fakePool, want netip.Addr) {
 }
 
 type dnsResponse struct {
-	data       []byte
-	hosts      []netip.Addr
+	owner      *Attachment // the port the hosts are routed into; nil: the selected one
 	fake       *fakeEntry
 	name       string
+	hosts      []netip.Addr
+	data       []byte
 	generation uint64
 	family     Family
 }
@@ -1392,6 +1440,9 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 		}
 	}
 	d := p.match(x.Name, netip.Addr{})
+	if d.Exit != "" && d.Exit != a.end.Name && !d.denied() {
+		return a.answerOwned(ctx, x, p, d.Exit)
+	}
 	protected := d.Action == Tunnel || d.Deferred
 	f := family(x.Type == dnsx.TypeAAAA)
 	now := m.clock.Now()
@@ -1451,15 +1502,14 @@ func (a *Attachment) matchDNSAddresses(x dnsx.Query, p dnsPolicy, first Decision
 			}
 			continue
 		}
-		if d.Deferred || d.Action == Tunnel {
-			if p.external && !remote {
-				result.code = dnsx.RCodeRefused
-				continue
-			}
+		switch {
+		case (d.Deferred || d.Action == Tunnel) && p.external && !remote:
+			result.code = dnsx.RCodeRefused
+		case d.Deferred || d.Action == Tunnel:
 			result.routed = append(result.routed, ip)
-		} else if first.Exit == "" {
+		case first.Exit == "":
 			result.direct = append(result.direct, ip)
-		} else {
+		default:
 			result.code = dnsx.RCodeRefused
 		}
 	}
@@ -1499,6 +1549,97 @@ func (a *Attachment) answerResolved(ctx context.Context, x dnsx.Query, p dnsPoli
 	r := routeReply(x, records, max(gen, version))
 	r.hosts, r.name = hosts, x.Name
 	return r
+}
+
+// answerOwned answers a name whose decision binds another attached port.
+// That port resolves the name, and the answer holds only the addresses
+// routed into its projection and read back. An absent port refuses.
+func (a *Attachment) answerOwned(ctx context.Context, x dnsx.Query, p dnsPolicy, exit string) dnsResponse {
+	m := a.m
+	m.mu.Lock()
+	owner := m.portLocked(exit)
+	live := a.currentLocked(p.epoch)
+	m.mu.Unlock()
+	switch {
+	case !live:
+		return dnsResponse{}
+	case owner == nil || owner == a:
+		return reply(x, dnsx.RCodeRefused, nil)
+	case x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA:
+		return reply(x, dnsx.RCodeOK, nil)
+	}
+	addrs, ttl, code := owner.resolveExit(ctx, x.Name)
+	if code != 0 {
+		return reply(x, code, nil)
+	}
+	routed, code := boundAddrs(x, p, exit, addrs)
+	if len(routed) == 0 {
+		return reply(x, code, nil)
+	}
+	f := family(x.Type == dnsx.TypeAAAA)
+	hosts := owner.routeOwned(a, routed, f, x.Name, p.epoch)
+	if len(hosts) == 0 {
+		return reply(x, dnsx.RCodeServFail, nil)
+	}
+	r := reply(x, dnsx.RCodeOK, addressRecords(x, hosts, ttl))
+	r.owner, r.hosts, r.name, r.family = owner, hosts, x.Name, f
+	return r
+}
+
+// boundAddrs keeps the resolved addresses the policy still binds to exit.
+func boundAddrs(x dnsx.Query, p dnsPolicy, exit string, addrs []netip.Addr) ([]netip.Addr, dnsx.RCode) {
+	var routed []netip.Addr
+	var code dnsx.RCode
+	for _, ip := range addrs {
+		ip = ip.Unmap()
+		if !matchesAddressType(x.Type, ip) {
+			continue
+		}
+		if d := p.match(x.Name, ip); d.Exit != exit || d.denied() {
+			code = dnsx.RCodeRefused
+			continue
+		}
+		routed = append(routed, ip)
+	}
+	return routed, code
+}
+
+// routeOwned holds host routes of a's projection for addrs on behalf of
+// the selected port sel and waits for their readback.
+func (a *Attachment) routeOwned(sel *Attachment, addrs []netip.Addr, f Family, name string, epoch uint64) []netip.Addr {
+	m := a.m
+	m.mu.Lock()
+	if !sel.currentLocked(epoch) || a.sc.Context().Err() != nil || a.looped.Load() {
+		m.mu.Unlock()
+		return nil
+	}
+	now := m.clock.Now()
+	needed := sel.addHostRoutesLocked(addrs, f, name, a, now)
+	pending := a.receiptLocked(f, now).Generation < needed
+	m.mu.Unlock()
+	if pending {
+		a.waitAttempt(needed)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !sel.currentLocked(epoch) {
+		return nil
+	}
+	now = m.clock.Now()
+	return slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
+		h, ok := m.hosts[ip]
+		return !ok || h.name != name || !a.ownsLocked(h, f, now)
+	})
+}
+
+// portLocked returns the live attached port named name.
+func (m *Engine) portLocked(name string) *Attachment {
+	for _, a := range m.ends {
+		if a.end.Name == name && a.sc.Context().Err() == nil && !a.looped.Load() {
+			return a
+		}
+	}
+	return nil
 }
 
 // answerFake answers a tunnel name with its fake address once the exit
@@ -1674,7 +1815,7 @@ func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64, name string, v
 		m.mu.Unlock()
 		return nil, 0
 	}
-	needed := a.addHostRoutesLocked(addrs, f, name, now)
+	needed := a.addHostRoutesLocked(addrs, f, name, nil, now)
 	pending := a.receiptLocked(f, now).Generation < needed
 	m.mu.Unlock()
 	if pending {
@@ -1690,7 +1831,7 @@ func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64, name string, v
 	needed = m.routeFloor[familyIndex(f)]
 	return slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
 		r, present := m.hosts[ip]
-		if !present || r.generation > verified || !now.Before(r.until) ||
+		if !present || r.owner != nil || r.generation > verified || !now.Before(r.until) ||
 			m.set.Matcher != nil && (r.name != name || r.floor != m.routeFloor[familyIndex(f)]) {
 			return true
 		}
@@ -1699,21 +1840,26 @@ func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64, name string, v
 	}), needed
 }
 
-func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name string, now time.Time) uint64 {
+// addHostRoutesLocked holds host routes for owner (nil: the selected
+// port). A live route of another owner keeps its owner.
+func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name string, owner *Attachment, now time.Time) uint64 {
 	m := a.m
-	floor := m.routeFloor[familyIndex(f)]
+	var floor uint64
+	if owner == nil {
+		floor = m.routeFloor[familyIndex(f)]
+	}
 	needed := floor
 	added := false
 	for _, ip := range addrs {
 		if a.isPeerLocked(ip) || m.set.Matcher != nil && slices.ContainsFunc(m.base.Exclude, func(p netip.Prefix) bool { return p.Contains(ip) }) {
 			continue
 		}
-		r, ok := m.hosts[ip]
+		r, ok, usable := m.hostSlotLocked(ip, owner, now)
+		if !usable {
+			continue
+		}
 		if !ok {
-			if len(m.hosts) >= m.maxHosts {
-				continue
-			}
-			r.generation = m.gen + 1
+			r = hostRoute{owner: owner, generation: m.gen + 1}
 			added = true
 		}
 		switch {
@@ -1730,6 +1876,26 @@ func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name stri
 		m.changedLocked()
 	}
 	return needed
+}
+
+// hostSlotLocked returns the host route of ip held by owner (ok), or
+// whether a new one may take its place: a live route of another owner
+// keeps it, and a new address needs room.
+func (m *Engine) hostSlotLocked(ip netip.Addr, owner *Attachment, now time.Time) (hostRoute, bool, bool) {
+	r, present := m.hosts[ip]
+	switch {
+	case present && r.owner == owner:
+		return r, true, true
+	case present:
+		return hostRoute{}, false, !now.Before(r.until)
+	}
+	return hostRoute{}, false, len(m.hosts) < m.maxHosts
+}
+
+// ownsLocked reports whether a, a port other than the selected one, holds
+// the live host route h and has read it back.
+func (a *Attachment) ownsLocked(h hostRoute, f Family, now time.Time) bool {
+	return h.owner == a && a != a.m.cur && now.Before(h.until) && a.receiptLocked(f, now).Generation >= h.generation
 }
 
 // routedLocked reports whether the selected device verified the required base routes.
@@ -1753,12 +1919,21 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse) boo
 	if !a.currentLocked(epoch) {
 		return false
 	}
+	now := a.m.clock.Now()
+	m := a.m
+	if owner := response.owner; owner != nil {
+		for _, ip := range response.hosts {
+			h, ok := m.hosts[ip]
+			if !ok || h.name != response.name || !owner.ownsLocked(h, response.family, now) {
+				return false
+			}
+		}
+		return true
+	}
 	if response.generation == 0 {
 		return true
 	}
-	now := a.m.clock.Now()
 	r := a.receiptLocked(response.family, now)
-	m := a.m
 	floor := m.routeFloor[familyIndex(response.family)]
 	if response.generation < floor || r.Generation < response.generation {
 		return false
@@ -1768,7 +1943,7 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse) boo
 	}
 	for _, ip := range response.hosts {
 		h, ok := m.hosts[ip]
-		if !ok || h.generation > r.Generation || !now.Before(h.until) || m.set.Matcher != nil && (h.name != response.name || h.floor != floor) {
+		if !ok || h.owner != nil || h.generation > r.Generation || !now.Before(h.until) || m.set.Matcher != nil && (h.name != response.name || h.floor != floor) {
 			return false
 		}
 	}

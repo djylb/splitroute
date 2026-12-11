@@ -20,6 +20,14 @@ linters:
     - exhaustruct_v5
     # Functions are ordered by topic, next to the code they serve.
     - funcorder
+    # The engine's packet and DNS paths check and release one lock in one
+    # function on purpose, so each decision is read and rechecked under
+    # the same hold; size metrics flag exactly those.
+    - cyclop
+    - gocognit
+    - gocyclo
+    - funlen
+    - maintidx
     # Deprecated, replaced by gomodguard_v2.
     - gomodguard
     # Import rules belong to each module's go.mod, not to a lint allowlist.

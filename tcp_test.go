@@ -32,7 +32,7 @@ func TestTCPDNSRedirectBothFamilies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			m, port, injected := newTCPDNSTest(t, splitroute.Config{
-				Policy:  splitroute.Settings{Exit: "egress", Rules: []string{"MATCH,reject"}},
+				Policy:  splitroute.Settings{Exit: "egress", Rules: []string{rejectAll}},
 				OnGuard: new(fakeGuard).callback(),
 			})
 			from, to := netip.MustParseAddrPort(test.from), netip.MustParseAddrPort(test.to)
@@ -51,7 +51,7 @@ func TestTCPDNSConfiguredEndpoints(t *testing.T) {
 	from4, from6 := parse("10.8.0.2:40000"), parse("[fd00::2]:40000")
 	to4, to6 := parse("198.18.0.1:5353"), parse("[2001:db8::1]:15353")
 	started, release := make(chan struct{}), make(chan struct{})
-	policy := splitroute.Settings{DNS: splitroute.DNSReal, DNSListen: []netip.AddrPort{to4, to6}, Rules: []string{"MATCH,reject"}}
+	policy := splitroute.Settings{DNS: splitroute.DNSReal, DNSListen: []netip.AddrPort{to4, to6}, Rules: []string{rejectAll}}
 	m, port, injected := newTCPDNSTest(t, splitroute.Config{Policy: policy,
 		OnQuery: func(q []byte) ([]byte, bool) {
 			x, _, _ := dnsx.ParseQuery(q)
@@ -114,7 +114,7 @@ func newTCPDNSTest(t *testing.T, cfg splitroute.Config) (*splitroute.Engine, *sp
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Start(sc, splitroute.StartOptions{}); err != nil {
+	if err = m.Start(sc, splitroute.StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	injected := make(chan []byte, 2)

@@ -54,11 +54,6 @@ type Settings struct {
 	// Matcher, when set, supplies the compiled policy instead of Rules.
 	// Rules and GeoIPRoutesMax are ignored while Matcher is set.
 	Matcher Matcher
-	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
-	// A negative value removes the limit.
-	GeoIPRoutesMax int
-	Global         bool
-	DNS            DNSMode
 	// DNSListen lists the addresses and ports for UDP and TCP DNS interception.
 	// An empty list uses the pool's first usable address on port 53.
 	// IPv4-mapped addresses become IPv4 before duplicate checks. Endpoints must
@@ -67,6 +62,11 @@ type Settings struct {
 	// The caller determines whether these addresses are usable on the host.
 	// New and SetPolicy copy the list. Settings returns a copy.
 	DNSListen []netip.AddrPort
+	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
+	// A negative value removes the limit.
+	GeoIPRoutesMax int
+	Global         bool
+	DNS            DNSMode
 	// NoKillSwitch allows fallback to system routing when the exit is lost.
 	NoKillSwitch bool
 	// LANTunnel also intercepts LAN traffic where the routing plan covers it.
@@ -162,7 +162,7 @@ func (s Settings) validateDNSListen(pool netip.Prefix, invalid Errors) Errors {
 		var err error
 		switch {
 		case raw.Addr().Zone() != "" || endpoint.Port() == 0 ||
-			!(ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast()):
+			!ip.IsGlobalUnicast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast():
 			err = errDNSEndpoint
 		case pool.Contains(ip) && ip != reserved:
 			err = errDNSPoolEndpoint

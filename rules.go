@@ -43,15 +43,17 @@ func (a Action) String() string {
 // use the mapped destination IP. Routed real DNS addresses carry any
 // unambiguous DNS name associated with the route.
 type MatchInput struct {
-	Domain   string
 	IP       netip.Addr
+	Domain   string
 	Port     uint16
 	Protocol uint8
 	DNS      bool
 }
 
 // Decision uses Action to classify the destination. Exit optionally binds
-// Tunnel to a named Port. That port must be the verified physical owner.
+// Tunnel to a named Port. The selected port carries it itself. Another
+// attached port resolves the name and gets its addresses in its own plan;
+// their DNS answer waits for that port's readback. An absent port refuses.
 // Deferred means more attributes are needed. Return it as a matched decision
 // when missing DNS attributes could change the outcome. DNS then uses the
 // device resolver and retains capture for a subsequent packet decision.
@@ -75,8 +77,8 @@ func (d Decision) denied() bool {
 // prefixes for Plan routes and exclusions. Include conditional traffic in
 // Settings.Include or Global when it needs capture beyond DNS-created routes.
 type Matcher interface {
-	Match(MatchInput) (Decision, bool)
-	Prefixes(Action) []netip.Prefix
+	Match(in MatchInput) (Decision, bool)
+	Prefixes(action Action) []netip.Prefix
 }
 
 // Match applies the built-in name rules to DNS and the IP rules to packets.
