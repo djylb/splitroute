@@ -714,6 +714,49 @@ func TestNamesAskedFirst(t *testing.T) {
 	}
 }
 
+// claimed names keep their answer under an active exit and under rules that
+// would tunnel them; a revoked claim and plain names take the rule table.
+func TestNamesClaimBeforeExitAndRules(t *testing.T) {
+	t.Parallel()
+	var granted atomic.Bool
+	granted.Store(true)
+	names := func(q []byte) ([]byte, bool) {
+		x, _, _ := dnsx.ParseQuery(q)
+		switch {
+		case x.Name == "app.granted.test" && granted.Load():
+			return dnsx.Reply(x, dnsx.RCodeOK, []dnsx.Record{{
+				Name: "app.granted.test.", Type: dnsx.TypeA, TTL: time.Minute, Data: addr("10.60.0.7").AsSlice(),
+			}}), true
+		case x.Name == "x.denied.test":
+			return dnsx.Reply(x, dnsx.RCodeRefused, nil), true
+		}
+		return nil, false
+	}
+	h := newHarness(t, splitroute.Settings{Exit: officePort, DNS: splitroute.DNSReal, Rules: []string{"DOMAIN-SUFFIX,granted.test,tunnel", matchDirectRule}}, names)
+	if rc, as := h.ask(t, "app.granted.test", dnsx.TypeA); rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("10.60.0.7") {
+		t.Fatalf("authorized suffix: %v %v", rc, as)
+	}
+	if rc, _ := h.ask(t, "x.denied.test", dnsx.TypeA); rc != dnsx.RCodeRefused {
+		t.Fatalf("unauthorized suffix: %v", rc)
+	}
+	if len(h.asked) != 0 {
+		t.Fatalf("claimed names reached the exit: %q", <-h.asked)
+	}
+	granted.Store(false)
+	if rc, as := h.ask(t, "app.granted.test", dnsx.TypeA); rc == dnsx.RCodeOK || len(as) != 0 {
+		t.Fatalf("revoked suffix kept its answer: %v %v", rc, as)
+	}
+	if got := <-h.asked; got != "app.granted.test" {
+		t.Fatalf("revoked suffix asked %q", got)
+	}
+	if rc, as := h.ask(t, databaseName, dnsx.TypeA); rc != dnsx.RCodeOK || len(as) != 1 || as[0] != addr("10.1.2.3") {
+		t.Fatalf("plain name: %v %v", rc, as)
+	}
+	if got := <-h.asked; got != databaseName {
+		t.Fatalf("plain name asked %q", got)
+	}
+}
+
 // the fake-ip cursor is saved ahead of the addresses handed out; a
 // restart with the same pool continues past every address the last run
 // may have handed out, so applications that still cache one never reach

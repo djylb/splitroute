@@ -60,7 +60,8 @@ type Config struct {
 	Geo   *geomatch.GeoData
 	// OnLocal resolves using the system path outside the attached device.
 	OnLocal ResolveFunc
-	// OnQuery answers application-owned DNS names before normal resolution.
+	// OnQuery answers application-owned DNS names before rules, the active
+	// exit and normal resolution; a claimed answer is returned unchanged.
 	OnQuery dnsx.Handler
 	// OnGuard installs an egress guard. The engine serializes calls and
 	// retries failures. On installation failure, OnGuard cleans up any partial state.
@@ -1380,15 +1381,19 @@ func (p dnsPolicy) match(name string, ip netip.Addr) Decision {
 }
 
 func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p dnsPolicy) dnsResponse {
+	m := a.m
+	// Names the host claims (private names, authorized split DNS suffixes)
+	// are authorization data, not rules: their answer stands whatever the
+	// rule table or the active exit would choose. Unclaimed names take
+	// the same rule table as every other lookup.
+	if m.names != nil {
+		if r, ok := m.names(q); ok {
+			return dnsResponse{data: r}
+		}
+	}
 	d := p.match(x.Name, netip.Addr{})
 	protected := d.Action == Tunnel || d.Deferred
 	f := family(x.Type == dnsx.TypeAAAA)
-	m := a.m
-	if !p.exit && m.names != nil && (!p.external || d.Action == Direct && !protected && d.Exit == "") {
-		if r, ok := m.names(q); ok {
-			return dnsResponse{data: r} // an application-owned DNS answer
-		}
-	}
 	now := m.clock.Now()
 	m.mu.Lock()
 	if !a.currentLocked(p.epoch) {
