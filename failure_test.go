@@ -75,7 +75,8 @@ func TestInjectedMatcherOwnership(t *testing.T) {
 	if code, ips := askInjectedEnd(t, first, "other.example"); code == 0 || len(ips) != 0 {
 		t.Fatalf("DNS answered before the bound exit read its routes back: %v %v", code, ips)
 	}
-	expected := addr("198.18.0.2")
+	// The bound name took the pool's first address.
+	expected := addr("198.18.0.3")
 	if code, ips := askInjectedEnd(t, first, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{expected}) {
 		t.Fatalf("selected exit DNS: %v %v", code, ips)
 	}

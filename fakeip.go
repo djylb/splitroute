@@ -24,6 +24,7 @@ type fakeEntry struct {
 	used      time.Time // last DNS answer or packet
 	elem      *list.Element
 	resolving *fakePending
+	owner     *Attachment // nil: the selected port; else the bound port
 	name      string
 	flows     int
 }

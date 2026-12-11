@@ -20,9 +20,10 @@ linters:
     - exhaustruct_v5
     # Functions are ordered by topic, next to the code they serve.
     - funcorder
-    # The engine's packet and DNS paths check and release one lock in one
-    # function on purpose, so each decision is read and rechecked under
-    # the same hold; size metrics flag exactly those.
+    # The engine's lock-scope design needs its packet and DNS paths as they
+    # are: each one reads, releases and rechecks one lock hold in a single
+    # function, so splitting them would split a hold. Size metrics flag
+    # exactly those, as tunx excludes them for its hot paths.
     - cyclop
     - gocognit
     - gocyclo

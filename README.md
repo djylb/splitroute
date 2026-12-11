@@ -18,7 +18,8 @@ DNS replies for tunneled destinations wait for route readback.
   Report a zero generation when withdrawing verification. An unselected
   port receives an empty plan with generation zero and removes its routes,
   unless a `Matcher` decision names it as `Exit`. That port then receives
-  a projection: host routes for the bound names it resolved. Install the
+  a projection: host routes for the bound names it resolved, or in fake-IP
+  mode their fake addresses, which that port translates to the real ones. Install the
   projection apart from the selected port's routes, for example in a
   routing table of its own, and acknowledge it the same way. The DNS answer
   and the flows wait for that readback. Closing the port withdraws them.

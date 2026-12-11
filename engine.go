@@ -550,6 +550,7 @@ func (m *Engine) invalidateFakeLocked() {
 			e.expires = time.Time{}
 			e.resolving = nil
 			e.flows = 0
+			e.owner = nil
 		}
 	}
 }
@@ -854,6 +855,13 @@ func (a *Attachment) unregister() {
 		m.ends = slices.DeleteFunc(m.ends, func(x *Attachment) bool { return x == a })
 		n := len(m.hosts)
 		maps.DeleteFunc(m.hosts, func(_ netip.Addr, h hostRoute) bool { return h.owner == a })
+		if m.pool != nil {
+			for _, e := range m.pool.byName {
+				if e.owner == a {
+					m.releaseFakeLocked(e)
+				}
+			}
+		}
 		if len(m.hosts) != n {
 			m.changedLocked()
 		}
@@ -1073,7 +1081,7 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 		return Drop
 	}
 	if h, ok := m.hosts[dst]; ok && h.owner == a && a != m.cur {
-		return a.outboundOwnedLocked(f, h, now)
+		return a.outboundOwnedLocked(b, f, h, now)
 	}
 	if a != m.cur || a.sc.Context().Err() != nil {
 		block := m.set.Matcher != nil && a.owned || m.viaLocked() != "" && a.end.Name == m.viaLocked()
@@ -1102,26 +1110,73 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 // outboundOwnedLocked passes a packet to a host route of a's projection
 // when the route is read back and the policy still binds its destination
 // to a. It releases the engine lock before returning.
-func (a *Attachment) outboundOwnedLocked(f pkt.Flow, h hostRoute, now time.Time) Verdict {
+func (a *Attachment) outboundOwnedLocked(b []byte, f pkt.Flow, h hostRoute, now time.Time) Verdict {
 	m, dst := a.m, f.Dst.Addr()
-	fam := family(dst.Is6())
-	if a.sc.Context().Err() != nil || !a.ownsLocked(h, fam, now) || a.isPeerLocked(dst) {
+	target, e := a.ownedTargetLocked(f, h, now)
+	if !target.IsValid() {
 		m.mu.Unlock()
 		return Drop
 	}
 	matcher := m.rules.matcher
 	m.mu.Unlock()
-	d, ok := matcher.Match(MatchInput{IP: dst, Port: f.Dst.Port(), Protocol: f.Proto, Domain: h.name})
+	d, ok := matcher.Match(MatchInput{IP: target, Port: f.Dst.Port(), Protocol: f.Proto, Domain: h.name})
 	if !ok || d.Exit != a.end.Name || d.Action != Tunnel || d.Deferred {
 		return Drop
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now = m.clock.Now()
 	cur, ok := m.hosts[dst]
-	if !ok || cur.generation != h.generation || cur.name != h.name || !a.ownsLocked(cur, fam, m.clock.Now()) {
+	if !ok || cur.generation != h.generation || cur.name != h.name {
 		return Drop
 	}
+	if again, same := a.ownedTargetLocked(f, cur, now); again != target || same != e {
+		return Drop
+	}
+	cur.until = now.Add(hostLife)
+	m.hosts[dst] = cur
+	if e != nil {
+		return a.translateFakeLocked(b, f, e, target, now)
+	}
 	return Pass
+}
+
+// ownedTargetLocked is the real destination of a packet to a host route
+// of a's projection: the address itself, or the bound fake mapping's
+// pinned or current real address. Invalid when a may not carry it.
+func (a *Attachment) ownedTargetLocked(f pkt.Flow, h hostRoute, now time.Time) (netip.Addr, *fakeEntry) {
+	m, dst := a.m, f.Dst.Addr()
+	if a.sc.Context().Err() != nil || !a.ownsLocked(h, family(dst.Is6()), now) || a.isPeerLocked(dst) {
+		return netip.Addr{}, nil
+	}
+	if m.pool == nil || !m.pool.pool.Contains(dst) {
+		return dst, nil
+	}
+	e := m.pool.byAddr[dst]
+	if e == nil || e.owner != a || !e.real.IsValid() || a.isPeerLocked(e.real) {
+		return netip.Addr{}, nil
+	}
+	if v := m.forward[connKey{proto: f.Proto, local: f.Src, remote: f.Dst}]; v != nil {
+		return v.real, e
+	}
+	return e.real, e
+}
+
+// releaseFakeLocked unbinds a mapping from its port: its real address,
+// its projected route and its flows end.
+func (m *Engine) releaseFakeLocked(e *fakeEntry) {
+	e.owner, e.real, e.expires = nil, netip.Addr{}, time.Time{}
+	for k, v := range m.conns {
+		if v.fake == e.addr {
+			delete(m.conns, k)
+			delete(m.forward, connKey{proto: k.proto, local: k.local, remote: netip.AddrPortFrom(v.fake, k.remote.Port())})
+		}
+	}
+	e.flows = 0
+	if _, ok := m.hosts[e.addr]; ok {
+		delete(m.hosts, e.addr)
+		m.changedLocked()
+	}
 }
 
 // outboundExitLocked releases the engine lock before returning.
@@ -1227,7 +1282,7 @@ func (a *Attachment) packetDestinationLocked(f pkt.Flow, now time.Time, in *Matc
 	}
 	in.IP = netip.Addr{}
 	entry := m.pool.byAddr[dst]
-	if entry == nil || !entry.real.IsValid() || !a.routedLocked(IPv4, now) {
+	if entry == nil || entry.owner != nil || !entry.real.IsValid() || !a.routedLocked(IPv4, now) {
 		return nil, hostRoute{}
 	}
 	in.Domain, in.IP = entry.name, entry.real
@@ -1268,19 +1323,35 @@ func (a *Attachment) Inbound(b []byte) {
 		return
 	}
 	m.mu.Lock()
-	if !a.routedLocked(IPv4, m.clock.Now()) || a.isPeerLocked(f.Src.Addr()) {
+	now := m.clock.Now()
+	if !a.routedLocked(IPv4, now) && a == m.cur || a.isPeerLocked(f.Src.Addr()) {
 		m.mu.Unlock()
 		return
 	}
 	var fake netip.Addr
-	if v := m.conns[connKey{proto: f.Proto, local: f.Dst, remote: f.Src}]; v != nil {
+	if v := m.conns[connKey{proto: f.Proto, local: f.Dst, remote: f.Src}]; v != nil && a.carriesFakeLocked(v.fake, now) {
 		fake = v.fake
-		v.used = m.clock.Now()
+		v.used = now
 	}
 	if fake.IsValid() {
 		pkt.RewriteAddr(b, false, fake)
 	}
 	m.mu.Unlock()
+}
+
+// carriesFakeLocked reports whether a translates replies for the fake
+// address: the selected port for its own mappings, another port for the
+// mappings bound to it and read back.
+func (a *Attachment) carriesFakeLocked(fake netip.Addr, now time.Time) bool {
+	m := a.m
+	e := m.pool.byAddr[fake]
+	if e == nil {
+		return false
+	}
+	if a == m.cur {
+		return e.owner == nil && a.routedLocked(IPv4, now)
+	}
+	return e.owner == a && a.ownsLocked(m.hosts[fake], IPv4, now)
 }
 
 // sweep drops expired host routes and idle flows until the end stops.
@@ -1576,6 +1647,9 @@ func (a *Attachment) answerOwned(ctx context.Context, x dnsx.Query, p dnsPolicy,
 	if len(routed) == 0 {
 		return reply(x, code, nil)
 	}
+	if p.mode == DNSFakeIP {
+		return a.answerOwnedFake(x, p, owner, routed, ttl)
+	}
 	f := family(x.Type == dnsx.TypeAAAA)
 	hosts := owner.routeOwned(a, routed, f, x.Name, p.epoch)
 	if len(hosts) == 0 {
@@ -1583,6 +1657,47 @@ func (a *Attachment) answerOwned(ctx context.Context, x dnsx.Query, p dnsPolicy,
 	}
 	r := reply(x, dnsx.RCodeOK, addressRecords(x, hosts, ttl))
 	r.owner, r.hosts, r.name, r.family = owner, hosts, x.Name, f
+	return r
+}
+
+// answerOwnedFake binds the name's fake mapping to owner and answers its
+// fake address once owner has read the address's route back. Rebinding
+// a mapping ends the flows of its previous port.
+func (a *Attachment) answerOwnedFake(x dnsx.Query, p dnsPolicy, owner *Attachment, routed []netip.Addr, ttl time.Duration) dnsResponse {
+	if x.Type != dnsx.TypeA {
+		return reply(x, dnsx.RCodeOK, nil)
+	}
+	m := a.m
+	now := m.clock.Now()
+	m.mu.Lock()
+	if m.pool == nil || !a.currentLocked(p.epoch) {
+		m.mu.Unlock()
+		return reply(x, dnsx.RCodeServFail, nil)
+	}
+	e := m.pool.lookup(x.Name, now)
+	var realIP netip.Addr
+	for _, ip := range routed {
+		if !a.isPeerLocked(ip) {
+			realIP = ip
+			break
+		}
+	}
+	if e == nil || !realIP.IsValid() {
+		m.mu.Unlock()
+		return reply(x, dnsx.RCodeServFail, nil)
+	}
+	if e.owner != owner {
+		m.releaseFakeLocked(e)
+		e.owner = owner
+	}
+	e.real, e.expires = realIP, now.Add(ttl)
+	fake := e.addr
+	m.mu.Unlock()
+	if len(owner.routeOwned(a, []netip.Addr{fake}, IPv4, x.Name, p.epoch)) == 0 {
+		return reply(x, dnsx.RCodeServFail, nil)
+	}
+	r := reply(x, dnsx.RCodeOK, addressRecords(x, []netip.Addr{fake}, FakeTTL))
+	r.owner, r.hosts, r.name, r.family = owner, []netip.Addr{fake}, x.Name, IPv4
 	return r
 }
 
@@ -1661,6 +1776,9 @@ func (a *Attachment) answerFake(ctx context.Context, x dnsx.Query, policy dnsPol
 		a.saveFakeAsync(p, want)
 		m.log.Warn("splitroute: fake-IP allocation unavailable", "pool", p.pool)
 		return reply(x, dnsx.RCodeServFail, nil)
+	}
+	if e.owner != nil {
+		m.releaseFakeLocked(e)
 	}
 	fake := e.addr
 	result := a.resolveFakeLocked(ctx, p, e, x, policy, first, version, now)
@@ -1926,6 +2044,11 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse) boo
 			h, ok := m.hosts[ip]
 			if !ok || h.name != response.name || !owner.ownsLocked(h, response.family, now) {
 				return false
+			}
+			if m.pool != nil && m.pool.pool.Contains(ip) {
+				if e := m.pool.byAddr[ip]; e == nil || e.owner != owner || !e.real.IsValid() {
+					return false
+				}
 			}
 		}
 		return true
