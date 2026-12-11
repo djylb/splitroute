@@ -43,17 +43,17 @@ func (a Action) String() string {
 // use the mapped destination IP. Routed real DNS addresses carry any
 // unambiguous DNS name associated with the route.
 type MatchInput struct {
-	IP       netip.Addr
 	Domain   string
+	IP       netip.Addr
 	Port     uint16
 	Protocol uint8
 	DNS      bool
 }
 
 // Decision uses Action to classify the destination. Exit optionally binds
-// Tunnel to a named Port. The selected port carries it itself. Another
-// attached port resolves the name and gets its addresses in its own plan;
-// their DNS answer waits for that port's readback. An absent port refuses.
+// Tunnel to a named Port with verified routes. It overrides the suffix and
+// prefix claims of other ports for DNS binding and, through ExitPrefixer,
+// for packet dispatch. An absent named port refuses.
 // Deferred means more attributes are needed. Return it as a matched decision
 // when missing DNS attributes could change the outcome. DNS then uses the
 // device resolver and retains capture for a subsequent packet decision.
@@ -79,6 +79,14 @@ func (d Decision) denied() bool {
 type Matcher interface {
 	Match(in MatchInput) (Decision, bool)
 	Prefixes(action Action) []netip.Prefix
+}
+
+// ExitPrefixer is an optional Matcher extension. ExitPrefixes returns the
+// unconditional Tunnel prefixes whose Decision names a port as Exit, by
+// port name. Those ports dispatch them ahead of claims (Plan.Bound);
+// Prefixes(Tunnel) should not list them again.
+type ExitPrefixer interface {
+	ExitPrefixes() map[string][]netip.Prefix
 }
 
 // Match applies the built-in name rules to DNS and the IP rules to packets.

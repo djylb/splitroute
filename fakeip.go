@@ -18,15 +18,17 @@ const fakeReuse = 10 * FakeTTL
 // fakeEntry is one name ↔ fake address mapping and the exit side's
 // address for it (invalid until resolved).
 type fakeEntry struct {
+	owner     *Attachment
+	binding   <-chan struct{}
 	addr      netip.Addr
 	real      netip.Addr
 	expires   time.Time // the exit side's answer holds until then
 	used      time.Time // last DNS answer or packet
 	elem      *list.Element
 	resolving *fakePending
-	owner     *Attachment // nil: the selected port; else the bound port
 	name      string
 	flows     int
+	claimed   bool
 }
 
 // fakePool hands out the fake addresses of a pool: a name
@@ -98,7 +100,9 @@ func (p *fakePool) reuseAddress(now time.Time) netip.Addr {
 			break
 		}
 		p.lru.Remove(b)
-		delete(p.byName, old.name)
+		if p.byName[old.name] == old {
+			delete(p.byName, old.name)
+		}
 		delete(p.byAddr, old.addr)
 		return old.addr
 	}
@@ -172,5 +176,37 @@ func (p *fakePool) saved(mark netip.Addr) {
 	}
 	if p.want == mark {
 		p.want = netip.Addr{}
+	}
+}
+
+// retire leaves the old address unavailable for reuse until its cache
+// and reverse flows age out.
+func (p *fakePool) retire(e *fakeEntry) {
+	delete(p.byName, e.name)
+	e.real = netip.Addr{}
+}
+
+func (m *Engine) revokeFakeLocked(owner *Attachment) {
+	if m.pool == nil {
+		return
+	}
+	for _, e := range m.pool.byName {
+		if e.owner == owner {
+			m.pool.retire(e)
+		}
+	}
+	for key, v := range m.forward {
+		if v.ingress == owner || v.entry.owner == owner {
+			delete(m.forward, key)
+		}
+	}
+}
+
+func (e *fakeEntry) authorized() bool {
+	select {
+	case <-e.binding:
+		return false
+	default:
+		return true
 	}
 }

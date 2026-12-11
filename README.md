@@ -12,18 +12,36 @@ DNS replies for tunneled destinations wait for route readback.
   `Settings.DNSEndpoints()` returns the effective list. `Plan.DNS` lists each
   address once for device configuration. Check address availability on the
   host before applying the policy.
-- `Attach` connects a port with packet injection, remote resolution and
-  live route receipts. Apply the current `Plan` on each `Watch` callback.
-  Use `Ack` to report its generation per family after device readback.
-  Report a zero generation when withdrawing verification. An unselected
-  port receives an empty plan with generation zero and removes its routes,
-  unless a `Matcher` decision names it as `Exit`. That port then receives
-  a projection: host routes for the bound names it resolved, or in fake-IP
-  mode their fake addresses, which that port translates to the real ones. Install the
-  projection apart from the selected port's routes, for example in a
-  routing table of its own, and acknowledge it the same way. The DNS answer
-  and the flows wait for that readback. Closing the port withdraws them.
-  Existing readback continues to cover unchanged routes as new plans arrive.
+- `Attach` connects a port with a logical route plan, DNS resolution, and
+  packet hooks. Supply its authorized prefixes, local includes, and DNS
+  suffixes in `Port.Claims`. Replace authorization with `SetClaims` and
+  publish the host's declaration sequence with `Engine.SetOrder`.
+  The exit carries the default routes. The policy owner also carries DNS
+  listener addresses and the fake-IP pool route.
+- A device with one attachment applies `Attachment.Plan` on each
+  `Attachment.Watch` callback. The owner of a shared device uses
+  `Engine.Watch` and applies a single `Engine.DevicePlan(ports...)`.
+  `Plan.Routes` includes each prefix once. Report its verified generation
+  to each participating attachment with `Ack` per family. Publish a zero
+  generation when verification is withdrawn. Existing readback continues
+  to cover unchanged routes as new plans arrive.
+- For a shared device, `Engine.Select` chooses the attachment by longest
+  prefix, then declaration order, with the exit as the default. A rule that
+  names a port as `Decision.Exit` overrides claims: a matcher implementing
+  `ExitPrefixer` lists its prefixes, which that port carries as
+  `Plan.Bound` and wins ahead of other claims. Feed the packet to the
+  selected attachment's `Outbound` hook.
+- A fake address is bound when resolved. A rule's `Decision.Exit` selects
+  the named port first. Otherwise the longest authorized suffix selects
+  the port, with declaration order deciding ties and the exit
+  handling names outside the authorized suffixes. A host with an existing
+  suffix authority can supply `Config.OnDNSOwner` and its revocation
+  signal. `Outbound` consumes translated packets for another port, and
+  that port's `OnForward` sends them. For separate interfaces, `OnSource`
+  selects a verified local address for the redirected packet. Apply the
+  `Inbound` verdict too so replies translated for another ingress and
+  replies to withdrawn flows are consumed. Removing a binding invalidates
+  its cached addresses and flows.
 - `Config.OnListenTCP` opens an unmarked wildcard TCP listener. It must
   share the device's network namespace so its synthetic-peer route
   returns replies through the packet hook. The kernel manages TCP and the

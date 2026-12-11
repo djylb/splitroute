@@ -31,6 +31,7 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	entered, complete := make(chan struct{}), make(chan struct{})
 	injected := make(chan struct{}, 1)
 	a, err := m.Attach(sc, splitroute.Port{
+		Claims: splitroute.Claims{Suffix: []string{"late.example"}},
 		OnResolve: func(ctx context.Context, _ string) ([]netip.Addr, time.Duration, error) {
 			close(entered)
 			select {
@@ -66,17 +67,18 @@ func TestInjectedMatcherOwnership(t *testing.T) {
 	if err := m.Start(sc, splitroute.StartOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	m.SetOrder([]string{officePort, homePort})
 	first := addEnd(t, m, sc, 1, officePort, false)
 	second := addEnd(t, m, sc, 2, officePort, false)
 	other := addEnd(t, m, sc, 3, homePort, false)
-	if second.i.Plan().Generation != 0 || other.i.Plan().Generation != 0 {
-		t.Fatal("standby got a physical plan")
+	if second.i.Plan().Generation == 0 || other.i.Plan().Generation == 0 || second.i.Plan().Active() || other.i.Plan().Active() {
+		t.Fatal("expected standby logical plans without shared policy routes")
 	}
-	if code, ips := askInjectedEnd(t, first, "other.example"); code == 0 || len(ips) != 0 {
-		t.Fatalf("DNS answered before the bound exit read its routes back: %v %v", code, ips)
+	other.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
+	if code, _ := askInjectedEnd(t, first, "other.example"); code != dnsx.RCodeRefused {
+		t.Fatalf("DNS used a port without route readback: %v", code)
 	}
-	// The bound name took the pool's first address.
-	expected := addr("198.18.0.3")
+	expected := addr("198.18.0.2")
 	if code, ips := askInjectedEnd(t, first, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{expected}) {
 		t.Fatalf("selected exit DNS: %v %v", code, ips)
 	}
@@ -105,7 +107,7 @@ func checkInjectedWithdrawal(t *testing.T, m *splitroute.Engine, end *exitEnd, f
 	if mapped, _ := splitroute.FakeMappingForTest(m, databaseName); mapped.IsValid() || end.i.Outbound(flow(443)) != splitroute.Drop {
 		t.Fatal("fresh receipt revived an old mapping")
 	}
-	if code, ips := askInjectedEnd(t, end, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{fake}) {
+	if code, ips := askInjectedEnd(t, end, databaseName); code != 0 || len(ips) != 1 || ips[0] == fake {
 		t.Fatalf("DNS did not rebuild the mapping: %v %v", code, ips)
 	}
 }
@@ -125,7 +127,7 @@ func checkInjectedReplacement(t *testing.T, first, second *exitEnd, fake netip.A
 	if second.i.Outbound(tcp(src, dst)) != splitroute.Drop {
 		t.Fatal("new owner inherited a DNS mapping")
 	}
-	if code, ips := askInjectedEnd(t, second, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{fake}) || second.i.Outbound(tcp(src, dst)) != splitroute.Pass {
+	if code, ips := askInjectedEnd(t, second, databaseName); code != 0 || len(ips) != 1 || ips[0] == fake || second.i.Outbound(tcp(src, netip.AddrPortFrom(ips[0], 443))) != splitroute.Pass {
 		t.Fatalf("new owner could not build its own mapping: %v %v", code, ips)
 	}
 }
@@ -158,7 +160,7 @@ func TestInjectedMatcherReloadDuringFlow(t *testing.T) {
 			case <-t.Context().Done():
 			}
 		}
-		return splitroute.Decision{Action: splitroute.Tunnel}, true
+		return splitroute.Decision{Action: splitroute.Tunnel, Exit: officePort}, true
 	}}
 	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSFakeIP, Matcher: matcher}, nil)
 	code, ips := h.ask(t, databaseName, dnsx.TypeA)
@@ -217,7 +219,7 @@ func checkDetachDuringResolution(ctx context.Context, t *testing.T, m *splitrout
 		t.Fatal("response survived detach")
 	default:
 	}
-	if resolved, exists := splitroute.FakeMappingForTest(m, "late.example"); !exists || resolved.IsValid() {
+	if resolved, exists := splitroute.FakeMappingForTest(m, "late.example"); exists || resolved.IsValid() {
 		t.Fatalf("late mapping: real %v, exists %v", resolved, exists)
 	}
 }

@@ -108,8 +108,9 @@ func (m *Engine) acceptTCP(c net.Conn) dnsx.Handler {
 		}
 		a := flow.owner
 		response := a.answer(a.sc.Context(), q, flow.epoch)
+		now := m.clock.Now()
 		m.mu.Lock()
-		valid := a.responseValidLocked(flow.epoch, response) && m.tcp.reverse[remote] == flow
+		valid := a.responseValidLocked(flow.epoch, response, now) && m.tcp.reverse[remote] == flow
 		m.mu.Unlock()
 		if !valid {
 			return nil, true
@@ -123,11 +124,11 @@ func (a *Attachment) outboundTCPLocked(b []byte, f pkt.Flow, now time.Time) (boo
 		return false, false
 	}
 	m, dst := a.m, f.Dst.Addr()
-	capture := m.capturesDNSLocked(f.Dst)
+	capture := a.capturesDNSLocked(f.Dst)
 	// A configured endpoint can share the synthetic peer address.
 	if m.tcp.port != 0 && f.Src.Port() == m.tcp.port && dst == m.tcpSource(family(dst.Is6())) &&
 		(!capture || m.tcp.reverse[f.Dst] != nil) {
-		return true, a.tcpReplyLocked(b, f)
+		return true, a.tcpReplyLocked(b, f, now)
 	}
 	if capture {
 		return true, a.tcpRedirectLocked(b, f, now)
@@ -162,7 +163,7 @@ func (a *Attachment) tcpRedirectLocked(b []byte, f pkt.Flow, now time.Time) bool
 	return pkt.RewriteTCP(b, r, entry.peer, netip.AddrPortFrom(f.Src.Addr(), m.tcp.port))
 }
 
-func (a *Attachment) tcpReplyLocked(b []byte, f pkt.Flow) bool {
+func (a *Attachment) tcpReplyLocked(b []byte, f pkt.Flow, now time.Time) bool {
 	m := a.m
 	entry := m.tcp.reverse[f.Dst]
 	if entry == nil || entry.owner != a || entry.epoch != m.epoch ||
@@ -173,7 +174,7 @@ func (a *Attachment) tcpReplyLocked(b []byte, f pkt.Flow) bool {
 	if !ok || r.Quote != nil {
 		return false
 	}
-	entry.used = m.clock.Now()
+	entry.used = now
 	return pkt.RewriteTCP(b, r, entry.original.Dst, entry.original.Src)
 }
 

@@ -54,14 +54,6 @@ type Settings struct {
 	// Matcher, when set, supplies the compiled policy instead of Rules.
 	// Rules and GeoIPRoutesMax are ignored while Matcher is set.
 	Matcher Matcher
-	// DNSListen lists the addresses and ports for UDP and TCP DNS interception.
-	// An empty list uses the pool's first usable address on port 53.
-	// IPv4-mapped addresses become IPv4 before duplicate checks. Endpoints must
-	// be unzoned unicast with nonzero ports. Only the first usable address can
-	// be used inside the pool.
-	// The caller determines whether these addresses are usable on the host.
-	// New and SetPolicy copy the list. Settings returns a copy.
-	DNSListen []netip.AddrPort
 	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
 	// A negative value removes the limit.
 	GeoIPRoutesMax int
@@ -70,7 +62,14 @@ type Settings struct {
 	// NoKillSwitch allows fallback to system routing when the exit is lost.
 	NoKillSwitch bool
 	// LANTunnel also intercepts LAN traffic where the routing plan covers it.
-	LANTunnel bool
+	LANTunnel bool // DNSListen lists the addresses and ports for UDP and TCP DNS interception.
+	// An empty list uses the pool's first usable address on port 53.
+	// IPv4-mapped addresses become IPv4 before duplicate checks. Endpoints must
+	// be unzoned unicast with nonzero ports. Only the first usable address can
+	// be used inside the pool.
+	// The caller determines whether these addresses are usable on the host.
+	// New and SetPolicy copy the list. Settings returns a copy.
+	DNSListen []netip.AddrPort
 }
 
 // Active reports anything to intercept.

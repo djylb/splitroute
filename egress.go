@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 )
 
 var (
@@ -96,6 +97,7 @@ type EgressOptions struct {
 
 // SetEgress changes the selected egress and reconciles its guard.
 func (m *Engine) SetEgress(opts EgressOptions) (Exits, error) {
+	now := m.clock.Now()
 	c := opts.Choice
 	if err := c.validate(); err != nil {
 		return Exits{}, err
@@ -116,7 +118,7 @@ func (m *Engine) SetEgress(opts EgressOptions) (Exits, error) {
 		}
 	}
 	if opts.ValidateOnly {
-		out := m.exitsLocked()
+		out := m.exitsLocked(now)
 		m.mu.Unlock()
 		return out, nil
 	}
@@ -132,18 +134,18 @@ func (m *Engine) SetEgress(opts EgressOptions) (Exits, error) {
 
 // Exits reports the current egress and the available ports.
 func (m *Engine) Exits() Exits {
+	now := m.clock.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.exitsLocked()
+	return m.exitsLocked(now)
 }
 
-func (m *Engine) exitsLocked() Exits {
+func (m *Engine) exitsLocked(now time.Time) Exits {
 	via := m.viaLocked()
 	out := Exits{Items: []ExitEnd{}, Use: via, State: ExitOff, KillSwitch: !m.set.NoKillSwitch, Guard: m.gErr}
 	up := false
-	now := m.clock.Now()
 	for _, a := range m.ends {
-		end := ExitEnd{Name: a.end.Name, ID: a.end.ID, InUse: via != "" && a == m.cur}
+		end := ExitEnd{Name: a.end.Name, ID: a.end.ID, InUse: a == m.exitLocked()}
 		if end.InUse {
 			end.IPv4, end.IPv6 = a.routedLocked(IPv4, now), a.routedLocked(IPv6, now)
 			up = end.IPv4 || end.IPv6
@@ -260,4 +262,12 @@ func family(ipv6 bool) Family {
 		return IPv6
 	}
 	return IPv4
+}
+
+// exitLocked reports the configured port only while it is attached.
+func (m *Engine) exitLocked() *Attachment {
+	if via := m.viaLocked(); via != "" && m.cur != nil && m.cur.end.Name == via && m.cur.liveLocked() {
+		return m.cur
+	}
+	return nil
 }

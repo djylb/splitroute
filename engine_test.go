@@ -36,6 +36,10 @@ const (
 	matchTunnelRule = "MATCH,tunnel"
 	matchDirectRule = "MATCH,direct"
 	rejectAll       = "MATCH,reject"
+	exitPort        = "exit"
+	labPort         = "lab"
+	firstPort       = "first"
+	secondPort      = "second"
 	directName      = "direct.example"
 	databaseName    = "db.corp.lan"
 )
@@ -221,6 +225,13 @@ type harness struct {
 	unverified6 atomic.Bool // inject failed readback after a plan change
 }
 
+func sTestClaims(s splitroute.Settings) splitroute.Claims {
+	if s.DNS == splitroute.DNSFakeIP && s.Matcher == nil {
+		return splitroute.Claims{Suffix: []string{"corp.lan"}}
+	}
+	return splitroute.Claims{}
+}
+
 func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harness {
 	t.Helper()
 	clk := timeshim.NewFake(time.Unix(1000, 0))
@@ -243,6 +254,8 @@ func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harn
 		switch name {
 		case databaseName:
 			return []netip.Addr{addr("2001:db8::9"), addr("10.1.2.3")}, time.Minute, nil
+		case directName:
+			return []netip.Addr{addr("192.0.2.1"), addr("2001:db8::1")}, time.Minute, nil
 		case "secret.corp.lan":
 			return nil, 0, splitroute.ErrRefused
 		}
@@ -252,7 +265,7 @@ func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harn
 	if opErr := m.Start(sc, splitroute.StartOptions{}); opErr != nil {
 		t.Fatal(opErr)
 	}
-	h.a, err = m.Attach(sc, splitroute.Port{ID: 1, Name: officePort, OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
+	h.a, err = m.Attach(sc, splitroute.Port{ID: 1, Name: officePort, Claims: sTestClaims(s), OnResolve: resolve, OnInject: func(b []byte) { h.inj <- b }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +541,7 @@ func TestInjectedMatcherDNSAndOutbound(t *testing.T) {
 							return splitroute.Decision{Action: splitroute.Reject}, true
 						}
 						if test.mode == splitroute.DNSFakeIP {
-							return splitroute.Decision{}, false // port-based rule cannot match DNS
+							return splitroute.Decision{Action: splitroute.Tunnel, Exit: officePort, Deferred: true}, true // port-based rule cannot match DNS
 						}
 						d.Deferred = true
 					} else if in.IP != realIP || in.Port != port || in.Protocol != pkt.ProtoTCP {
@@ -613,7 +626,7 @@ func checkHostRouteExpiryAndReload(t *testing.T, h *harness) {
 	if p := <-h.routes; slices.Contains(p.Extra, pfx("10.7.0.9/32")) {
 		t.Fatal("host route kept past its life")
 	}
-	if err := h.m.SetPolicy(splitroute.Settings{Global: true, Exclude: []netip.Prefix{pfx("192.0.2.0/24")}}); err != nil {
+	if err := h.m.SetPolicy(splitroute.Settings{Exit: officePort, Exclude: []netip.Prefix{pfx("192.0.2.0/24")}}); err != nil {
 		t.Fatal(err)
 	}
 	if p := <-h.routes; !p.Global || len(p.Extra) != 0 || !slices.Equal(p.Exclude, []netip.Prefix{pfx("192.0.2.0/24")}) {
@@ -645,46 +658,12 @@ func TestTunnelNameRequiresAppliedFamily(t *testing.T) {
 	}
 }
 
-// One access end is intercepted at a time: the others get an empty plan
-// until the first is released.
 func TestDNSProtocolQueryNotImplemented(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSReal, Rules: []string{matchDirectRule}}, nil)
 	const axfr dnsx.Type = 252
 	if code, answers := h.ask(t, directName, axfr); code != dnsx.RCodeNotImp || len(answers) != 0 {
 		t.Fatalf("AXFR: code %v, answers %v", code, answers)
-	}
-}
-
-func TestOneAccessEnd(t *testing.T) {
-	t.Parallel()
-	m, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{Global: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
-	defer func() { sc.Close(nil); <-sc.Finished() }()
-	if opErr := m.Start(sc, splitroute.StartOptions{}); opErr != nil {
-		t.Fatal(opErr)
-	}
-	a, err := m.Attach(sc, splitroute.Port{ID: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a == nil || !a.Plan().Global {
-		t.Fatal("first end not intercepted")
-	}
-	b, err := m.Attach(sc, splitroute.Port{ID: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if b.Plan().Active() {
-		t.Fatal("second end intercepted too")
-	}
-	a.Close()
-	if !b.Plan().Global {
-		t.Fatal("released end not handed on")
 	}
 }
 
