@@ -36,6 +36,65 @@ func (a Action) String() string {
 	return "Action(" + strconv.Itoa(int(a)) + ")"
 }
 
+// MatchInput describes the destination being classified. DNS is true for a
+// name lookup, where Port and Protocol are both zero. IP is invalid until
+// resolution supplies a candidate. A packet has its IP protocol number and,
+// when available, its destination port and original domain. Fake-IP packets
+// use the mapped destination IP. Routed real DNS addresses carry any
+// unambiguous DNS name associated with the route.
+type MatchInput struct {
+	Domain   string
+	IP       netip.Addr
+	Port     uint16
+	Protocol uint8
+	DNS      bool
+}
+
+// Decision uses Action to classify the destination. Exit optionally binds
+// Tunnel to a named Port. That port must be the verified physical owner.
+// Deferred means more attributes are needed. Return it as a matched decision
+// when missing DNS attributes could change the outcome. DNS then uses the
+// device resolver and retains capture for a subsequent packet decision.
+// Exit can also bind a Deferred decision. Deferred packets are dropped.
+type Decision struct {
+	Exit     string
+	Action   Action
+	Deferred bool
+}
+
+func (d Decision) denied() bool {
+	return d.Action >= Reject || d.Exit != "" && d.Action != Tunnel && !d.Deferred
+}
+
+// Matcher is an immutable, concurrent-safe compiled policy with no I/O.
+// The engine calls both methods outside its locks.
+// With a host-supplied matcher, an unmatched DNS input is deferred. Direct
+// DNS resolution requires an explicit Direct decision that is safe with the
+// available attributes. An intercepted packet requires a Tunnel decision
+// to pass through the device. Prefixes returns unconditional destination
+// prefixes for Plan routes and exclusions. Include conditional traffic in
+// Settings.Include or Global when it needs capture beyond DNS-created routes.
+type Matcher interface {
+	Match(MatchInput) (Decision, bool)
+	Prefixes(Action) []netip.Prefix
+}
+
+// Match applies the built-in name rules to DNS and the IP rules to packets.
+// It filters rejected IPs from DNS answers. A packet associated with a DNS
+// name can also match the name rules.
+func (rs *Rules) Match(in MatchInput) (Decision, bool) {
+	if in.IP.IsValid() {
+		if action, ok := rs.IP(in.IP); ok && (!in.DNS || action == Reject) {
+			return Decision{Action: action}, true
+		}
+	}
+	if in.Domain != "" {
+		action, ok := rs.Name(in.Domain)
+		return Decision{Action: action}, ok
+	}
+	return Decision{}, false
+}
+
 func parseAction(s string) (Action, error) {
 	switch s {
 	case "tunnel":

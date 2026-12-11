@@ -189,7 +189,10 @@ type RuleStatus struct {
 func (m *Engine) RuleStatus() RuleStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.rules.Status()
+	if m.rules.builtin == nil {
+		return RuleStatus{}
+	}
+	return m.rules.builtin.Status()
 }
 
 // SetTransportPeers changes the physical-path exceptions and publishes a

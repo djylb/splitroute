@@ -48,6 +48,157 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	checkDetachDuringResolution(ctx, t, m, a, entered, complete, injected)
 }
 
+func TestInjectedMatcherOwnership(t *testing.T) {
+	t.Parallel()
+	matcher := hostMatcher{match: func(in splitroute.MatchInput) (splitroute.Decision, bool) {
+		exit := officePort
+		if in.Domain == "other.example" || in.Port == 8080 {
+			exit = homePort
+		}
+		return splitroute.Decision{Action: splitroute.Tunnel, Exit: exit}, true
+	}}
+	m, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{DNS: splitroute.DNSFakeIP, Matcher: matcher}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
+	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
+	if err := m.Start(sc, splitroute.StartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	first := addEnd(t, m, sc, 1, officePort, false)
+	second := addEnd(t, m, sc, 2, officePort, false)
+	other := addEnd(t, m, sc, 3, homePort, false)
+	if second.i.Plan().Generation != 0 || other.i.Plan().Generation != 0 {
+		t.Fatal("standby got a physical plan")
+	}
+	if code, _ := askInjectedEnd(t, first, "other.example"); code != dnsx.RCodeRefused {
+		t.Fatalf("DNS used an unselected logical exit: %v", code)
+	}
+	expected := addr("198.18.0.2")
+	if code, ips := askInjectedEnd(t, first, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{expected}) {
+		t.Fatalf("selected exit DNS: %v %v", code, ips)
+	}
+	checkInjectedWithdrawal(t, m, first, expected)
+	first.release()
+	checkInjectedReplacement(t, first, second, expected)
+}
+
+func checkInjectedWithdrawal(t *testing.T, m *splitroute.Engine, end *exitEnd, fake netip.Addr) {
+	t.Helper()
+	src := netip.MustParseAddrPort("10.8.0.2:40000")
+	flow := func(port uint16) []byte { return tcp(src, netip.AddrPortFrom(fake, port)) }
+	if end.i.Outbound(flow(443)) != splitroute.Pass || end.i.Outbound(flow(8080)) != splitroute.Drop {
+		t.Fatal("flow was not bound to its requested exit")
+	}
+	old := end.i.Plan().Generation
+	end.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
+	end.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: old})
+	if end.i.Outbound(flow(443)) != splitroute.Drop {
+		t.Fatal("old acknowledgement restored a revoked flow")
+	}
+	if code, _ := askInjectedEnd(t, end, databaseName); code != dnsx.RCodeRefused {
+		t.Fatalf("DNS used a revoked exit: %v", code)
+	}
+	end.verify(true)
+	if real, _ := splitroute.FakeMappingForTest(m, databaseName); real.IsValid() || end.i.Outbound(flow(443)) != splitroute.Drop {
+		t.Fatal("fresh receipt revived an old mapping")
+	}
+	if code, ips := askInjectedEnd(t, end, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{fake}) {
+		t.Fatalf("DNS did not rebuild the mapping: %v %v", code, ips)
+	}
+}
+
+func checkInjectedReplacement(t *testing.T, first, second *exitEnd, fake netip.Addr) {
+	t.Helper()
+	if first.i.Plan().Generation != 0 || second.i.Plan().Generation == 0 {
+		t.Fatal("physical ownership did not move to the replacement")
+	}
+	src := netip.MustParseAddrPort("10.8.0.2:40000")
+	dst := netip.AddrPortFrom(fake, 443)
+	first.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: second.i.Plan().Generation})
+	if first.i.Outbound(tcp(src, dst)) != splitroute.Drop || second.i.Outbound(tcp(src, dst)) != splitroute.Drop {
+		t.Fatal("same-name replacement inherited an old flow")
+	}
+	second.verify(true)
+	if second.i.Outbound(tcp(src, dst)) != splitroute.Drop {
+		t.Fatal("new owner inherited a DNS mapping")
+	}
+	if code, ips := askInjectedEnd(t, second, databaseName); code != 0 || !slices.Equal(ips, []netip.Addr{fake}) || second.i.Outbound(tcp(src, dst)) != splitroute.Pass {
+		t.Fatalf("new owner could not build its own mapping: %v %v", code, ips)
+	}
+}
+
+func askInjectedEnd(t *testing.T, end *exitEnd, name string) (dnsx.RCode, []netip.Addr) {
+	t.Helper()
+	if end.i.Outbound(query(name, dnsx.TypeA)) != splitroute.Drop {
+		t.Fatal("DNS query escaped")
+	}
+	_, _, payload, ok := pkt.UDPPayload(end.next(t))
+	if !ok {
+		t.Fatal("expected a UDP DNS response")
+	}
+	code, ips, ok := dnsAnswers(payload)
+	if !ok {
+		t.Fatal("invalid DNS response")
+	}
+	return code, ips
+}
+
+func TestInjectedMatcherReloadDuringFlow(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{}, 1)
+	defer close(release)
+	matcher := hostMatcher{match: func(in splitroute.MatchInput) (splitroute.Decision, bool) {
+		if !in.DNS {
+			close(entered)
+			select {
+			case <-release:
+			case <-t.Context().Done():
+			}
+		}
+		return splitroute.Decision{Action: splitroute.Tunnel}, true
+	}}
+	h := newHarness(t, splitroute.Settings{DNS: splitroute.DNSFakeIP, Matcher: matcher}, nil)
+	code, ips := h.ask(t, databaseName, dnsx.TypeA)
+	if code != 0 || len(ips) != 1 {
+		t.Fatalf("DNS answer: %v %v", code, ips)
+	}
+	dst := netip.AddrPortFrom(ips[0], 443)
+	b := tcp(netip.MustParseAddrPort("10.8.0.2:40000"), dst)
+	verdict := make(chan splitroute.Verdict, 1)
+	go func() { verdict <- h.a.Outbound(b) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("matcher was not called for the flow")
+	}
+	loaded := make(chan error, 1)
+	go func() {
+		loaded <- h.m.SetPolicy(splitroute.Settings{DNS: splitroute.DNSFakeIP, Rules: []string{"MATCH,reject"}})
+	}()
+	select {
+	case err := <-loaded:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("matcher held the policy lock")
+	}
+	release <- struct{}{}
+	select {
+	case got := <-verdict:
+		if f, _ := pkt.FlowOf(b); got != splitroute.Drop || f.Dst != dst {
+			t.Fatalf("previous matcher rewrote the packet: %v %v", got, f.Dst)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("flow did not finish")
+	}
+	if code, _ := h.ask(t, databaseName, dnsx.TypeA); code != dnsx.RCodeNXDomain {
+		t.Fatalf("built-in rules did not take over: %v", code)
+	}
+}
+
 func checkDetachDuringResolution(ctx context.Context, t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, entered <-chan struct{}, complete chan<- struct{}, injected <-chan struct{}) {
 	t.Helper()
 	if a.Outbound(query("late.example", dnsx.TypeA)) != splitroute.Drop {

@@ -56,7 +56,6 @@ var (
 	errNonnegative       = errors.New("must be nonnegative")
 	errRequired          = errors.New("required")
 	errInvalidCursor     = errors.New("splitroute: invalid fake-IP cursor")
-	errNoIPv4            = errors.New("no IPv4 address")
 	errChoiceMode        = errors.New("unknown selection mode")
 	errChoicePort        = errors.New("a port is required only in ChoiceUse mode")
 	errTransportEndpoint = errors.New("invalid transport endpoint")

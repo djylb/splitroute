@@ -51,6 +51,9 @@ type Settings struct {
 	Include []netip.Prefix
 	Exclude []netip.Prefix
 	Rules   []string
+	// Matcher, when set, supplies the compiled policy instead of Rules.
+	// Rules and GeoIPRoutesMax are ignored while Matcher is set.
+	Matcher Matcher
 	// GeoIPRoutesMax limits GEOIP expansion. Zero uses DefaultGeoIPRoutes.
 	// A negative value removes the limit.
 	GeoIPRoutesMax int
@@ -72,7 +75,7 @@ type Settings struct {
 
 // Active reports anything to intercept.
 func (s Settings) Active() bool {
-	return s.Global || s.Exit != "" || len(s.Include) > 0 || len(s.Rules) > 0 || s.DNS != DNSOff
+	return s.Global || s.Exit != "" || len(s.Include) > 0 || s.Matcher != nil || len(s.Rules) > 0 || s.DNS != DNSOff
 }
 
 // DNSAddr returns the pool's first usable address, used for default DNS and
@@ -137,8 +140,10 @@ func (s Settings) Validate() error {
 	if a := s.TCPSource6; a.IsValid() && (!a.Is6() || a.Is4In6() || !a.IsGlobalUnicast() || a.Zone() != "") {
 		invalid = append(invalid, &FieldError{Field: "TCPSource6", Err: errTCPSource6})
 	}
-	_, ruleErrors := parseRules(s.Rules, s.DNS == DNSOff)
-	invalid = append(invalid, ruleErrors...)
+	if s.Matcher == nil {
+		_, ruleErrors := parseRules(s.Rules, s.DNS == DNSOff)
+		invalid = append(invalid, ruleErrors...)
+	}
 	if len(invalid) != 0 {
 		return invalid
 	}

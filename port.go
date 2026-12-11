@@ -63,6 +63,10 @@ type RouteReceipt struct {
 	Ready      bool
 }
 
+func (r RouteReceipt) live(now time.Time) bool {
+	return r.Err == nil && (r.ValidUntil.IsZero() || now.Before(r.ValidUntil))
+}
+
 // Verdict is the action for an outbound packet.
 type Verdict uint8
 

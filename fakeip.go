@@ -23,7 +23,7 @@ type fakeEntry struct {
 	expires   time.Time // the exit side's answer holds until then
 	used      time.Time // last DNS answer or packet
 	elem      *list.Element
-	resolving chan struct{}
+	resolving *fakePending
 	name      string
 	flows     int
 }

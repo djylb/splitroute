@@ -26,7 +26,7 @@ func AcceptTCPForTest(m *Engine, conn net.Conn) dnsx.Handler { return m.acceptTC
 func AdvanceForTest(a *Attachment, generation uint64) { a.advance(generation) }
 
 func RouteHostsForTest(a *Attachment, addresses []netip.Addr, epoch uint64) ([]netip.Addr, uint64) {
-	return a.routeHosts(addresses, epoch)
+	return a.routeHosts(addresses, epoch, "", 0)
 }
 
 type FakePoolForTest struct{ pool *fakePool }
@@ -81,7 +81,7 @@ func FakeMappingForTest(m *Engine, name string) (netip.Addr, bool) {
 func CompiledRulesForTest(m *Engine) *Rules {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.rules
+	return m.rules.builtin
 }
 
 func EpochForTest(m *Engine) uint64 {
