@@ -664,7 +664,13 @@ func (m *Engine) SetOrder(names []string) {
 	}
 }
 
+// beforeLocked reports whether a precedes b in declaration order. Any
+// attachment precedes no attachment (nil b), so callers seeding a search
+// with a nil winner need no special case.
 func (m *Engine) beforeLocked(a, b *Attachment) bool {
+	if b == nil {
+		return true
+	}
 	left, right := m.order[a.end.Declaration], m.order[b.end.Declaration]
 	if left != right {
 		return left != 0 && (right == 0 || left < right)
@@ -2085,21 +2091,22 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse, now
 	if response.generation == 0 {
 		return true
 	}
+	owner := a
 	if response.owner != nil {
-		a = response.owner
+		owner = response.owner
 	}
-	r := a.receiptLocked(response.family, now)
-	m := a.m
-	floor := a.routeFloor[familyIndex(response.family)]
+	r := owner.receiptLocked(response.family, now)
+	m := owner.m
+	floor := owner.routeFloor[familyIndex(response.family)]
 	if response.generation < floor || r.Generation < response.generation {
 		return false
 	}
-	if e := response.fake; e != nil && (m.pool == nil || m.pool.byAddr[e.addr] != e || e.owner != a || !e.authorized() || !e.real.IsValid() || a.isPeerLocked(e.real)) {
+	if e := response.fake; e != nil && (m.pool == nil || m.pool.byAddr[e.addr] != e || e.owner != owner || !e.authorized() || !e.real.IsValid() || owner.isPeerLocked(e.real)) {
 		return false
 	}
 	for _, ip := range response.hosts {
 		h, ok := m.hosts[ip]
-		if !ok || h.owner != a || h.generation > r.Generation || !now.Before(h.until) || m.set.Matcher != nil && (h.name != response.name || h.floor != floor) {
+		if !ok || h.owner != owner || h.generation > r.Generation || !now.Before(h.until) || m.set.Matcher != nil && (h.name != response.name || h.floor != floor) {
 			return false
 		}
 	}
