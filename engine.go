@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log/slog"
 	"maps"
@@ -129,6 +130,7 @@ type Engine struct {
 	forward         map[connKey]*connVal     // original flow → its pinned translation
 	gBackoff        *backoff.Backoff
 	gRetry          *timeshim.ChanTimer
+	gLogged         string // the guard failure last logged; a repeat is not
 	sc              *lifecycle.Scope
 	claimed         func() // releases the claim; nil: none held
 	set             Settings
@@ -738,8 +740,9 @@ func (m *Engine) viaLocked() string {
 // (SetBlock: the DNS capture stays, no window of the old state removed
 // before the new one is up) or closed. Its system calls run outside
 // m.mu, one at a time. A failure keeps the guard as it was, is reported
-// (exit state unguarded while none is open) and retried with
-// backoff.
+// (exit state unguarded while none is open; logged once per distinct
+// error) and retried with backoff, unless it is a permission denial:
+// that is permanent until the settings change and sync again.
 func (m *Engine) syncGuard() {
 	m.gMu.Lock()
 	defer m.gMu.Unlock()
@@ -756,13 +759,19 @@ func (m *Engine) syncGuard() {
 	defer m.mu.Unlock()
 	m.guard, m.gBlock = g, gBlock
 	if err == nil {
-		m.gErr = nil
+		m.gErr, m.gLogged = nil, ""
 		m.gBackoff.Reset()
 		return
 	}
 	m.gErr = err
-	m.log.Error("splitroute: exit guard not as configured: DNS capture or the kill switch may not be enforced; retrying", "err", err, "guard_open", g != nil, "kill_switch", gBlock)
-	m.retryGuardLocked()
+	denied := errors.Is(err, fs.ErrPermission)
+	if msg := err.Error(); msg != m.gLogged {
+		m.gLogged = msg
+		m.log.Error("splitroute: exit guard not as configured: DNS capture or the kill switch may not be enforced", "err", err, "guard_open", g != nil, "kill_switch", gBlock, "retry", !denied)
+	}
+	if !denied {
+		m.retryGuardLocked()
+	}
 }
 
 type guardResult struct {

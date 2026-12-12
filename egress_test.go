@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
 	"net/netip"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,4 +650,62 @@ func checkReadbackAfterPolicyChange(t *testing.T, m *splitroute.Engine, a *split
 	if a.Outbound(v6) != splitroute.Drop {
 		t.Fatal("IPv6 route survived withdrawal")
 	}
+}
+
+// A permission denial is permanent: logged once, no timed retry.
+func TestGuardDeniedLoggedOnceNoRetry(t *testing.T) {
+	t.Parallel()
+	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
+	defer func() { sc.Close(nil); <-sc.Finished() }()
+	clk := timeshim.NewFake(time.Unix(1000, 0))
+	var logs strings.Builder
+	var lmu sync.Mutex
+	log := slog.New(slog.NewTextHandler(&lockedWriter{mu: &lmu, w: &logs}, nil))
+	var opens atomic.Int32
+	deny := func(splitroute.GuardOptions) (splitroute.Guard, error) {
+		opens.Add(1)
+		return nil, fmt.Errorf("open guard: %w", fs.ErrPermission)
+	}
+	m, err := splitroute.New(splitroute.Config{Clock: clk, Log: log, OnGuard: deny})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	addEnd(t, m, sc, 2, officePort, false)
+	if err := m.Start(sc, splitroute.StartOptions{Choice: splitroute.Choice{Mode: splitroute.ChoiceUse, Port: officePort}}); err != nil {
+		t.Fatal(err)
+	}
+	if x := m.Exits(); x.State != splitroute.ExitUnguarded || x.Guard == nil {
+		t.Fatalf("denied guard shown as %+v", x)
+	}
+	for _, d := range clk.Deadlines() {
+		if d.Sub(clk.Now()) <= time.Second {
+			t.Fatalf("guard retry scheduled after a denial: %v", d)
+		}
+	}
+	n := opens.Load()
+	if err := m.SetPolicy(splitroute.Settings{NoKillSwitch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if opens.Load() == n {
+		t.Fatal("a settings change did not try the guard again")
+	}
+	lmu.Lock()
+	got := strings.Count(logs.String(), "exit guard not as configured")
+	lmu.Unlock()
+	if got != 1 {
+		t.Fatalf("logged %d times:\n%s", got, logs.String())
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *strings.Builder
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.w.Write(p)
+	return len(p), nil
 }
