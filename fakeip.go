@@ -182,6 +182,9 @@ func (p *fakePool) saved(mark netip.Addr) {
 // retire leaves the old address unavailable for reuse until its cache
 // and reverse flows age out.
 func (p *fakePool) retire(e *fakeEntry) {
+	if e.owner != nil {
+		e.owner.fwdState.Store(nil)
+	}
 	delete(p.byName, e.name)
 	e.real = netip.Addr{}
 }
@@ -195,11 +198,16 @@ func (m *Engine) revokeFakeLocked(owner *Attachment) {
 			m.pool.retire(e)
 		}
 	}
-	for key, v := range m.forward {
+	for _, v := range m.forward {
 		if v.ingress == owner || v.entry.owner == owner {
-			delete(m.forward, key)
+			m.removeForwardLocked(v)
 		}
 	}
+}
+
+func (m *Engine) removeForwardLocked(v *connVal) {
+	v.entry.owner.fwdState.Store(nil)
+	delete(m.forward, v.key)
 }
 
 func (e *fakeEntry) authorized() bool {

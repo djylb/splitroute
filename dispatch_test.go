@@ -17,27 +17,32 @@ import (
 
 func startDispatchEngine(t *testing.T, policy splitroute.Settings) (*splitroute.Engine, *lifecycle.Scope) {
 	t.Helper()
-	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
-	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
-	engine, err := splitroute.New(splitroute.Config{
+	return startEngine(t, splitroute.Config{
 		Clock: timeshim.NewFake(time.Unix(1000, 0)), Policy: policy, OnGuard: new(fakeGuard).callback(),
 	})
+}
+
+func startEngine(tb testing.TB, cfg splitroute.Config) (*splitroute.Engine, *lifecycle.Scope) {
+	tb.Helper()
+	sc := lifecycle.New(tb.Context(), lifecycle.CancelOnError())
+	tb.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
+	engine, err := splitroute.New(cfg)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	if err := engine.Start(sc, splitroute.StartOptions{}); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return engine, sc
 }
 
-func attachDispatchPort(t *testing.T, engine *splitroute.Engine, sc *lifecycle.Scope, port splitroute.Port) *splitroute.Attachment {
-	t.Helper()
+func attachDispatchPort(tb testing.TB, engine *splitroute.Engine, sc *lifecycle.Scope, port splitroute.Port) *splitroute.Attachment {
+	tb.Helper()
 	a, err := engine.Attach(sc, port)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	t.Cleanup(a.Close)
+	tb.Cleanup(a.Close)
 	a.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: a.Plan().Generation})
 	return a
 }
@@ -175,4 +180,113 @@ func TestSharedDeviceFakeIPBindingAndWithdrawal(t *testing.T) {
 			t.Fatal("withdrawn flow was delivered after revocation")
 		}
 	})
+}
+
+func resolveFakeIP(tb testing.TB, ingress *splitroute.Attachment, replies <-chan []byte, name string) netip.Addr {
+	tb.Helper()
+	ingress.Outbound(query(name, dnsx.TypeA))
+	_, _, reply, udp := pkt.UDPPayload(<-replies)
+	code, addrs, ok := dnsAnswers(reply)
+	if !udp || !ok || code != 0 || len(addrs) != 1 || !splitroute.DefaultPool().Contains(addrs[0]) {
+		tb.Fatalf("fake DNS reply: %v %v", code, addrs)
+	}
+	return addrs[0]
+}
+
+const (
+	renewRoute    = "renew"
+	expireRoute   = "expire"
+	revokeBinding = "revoke"
+)
+
+// Hold the first callback so the next packets cross a state change in the queue.
+func TestQueuedFakeIPForward(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{renewRoute, expireRoute, "withdraw", "route", revokeBinding, "retire", "reload", "detach", "sweep", "shutdown"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { checkQueuedForward(t, change) })
+		})
+	}
+}
+
+func checkQueuedForward(t *testing.T, change string) {
+	t.Helper()
+	clk := timeshim.NewFake(time.Unix(1000, 0))
+	policy := splitroute.Settings{Exit: exitPort, DNS: splitroute.DNSFakeIP, Rules: []string{matchTunnelRule}}
+	cfg := splitroute.Config{Clock: clk, Policy: policy}
+	revoked := make(chan struct{})
+	if change == revokeBinding {
+		cfg.OnDNSOwner = func(string) (string, int64, <-chan struct{}) { return labPort, 0, revoked }
+	}
+	engine, sc := startEngine(t, cfg)
+	replies := make(chan []byte, 1)
+	ingress := attachDispatchPort(t, engine, sc, splitroute.Port{
+		Name: exitPort, OnInject: func(packet []byte) { replies <- packet },
+	})
+	resume := make(chan struct{})
+	var ports []uint16
+	owner := attachDispatchPort(t, engine, sc, splitroute.Port{
+		Name: labPort, Claims: splitroute.Claims{Suffix: []string{databaseName}},
+		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+			return []netip.Addr{addr("192.0.2.20")}, time.Minute, nil
+		},
+		OnForward: func(packet []byte) {
+			flow, _ := pkt.FlowOf(packet)
+			ports = append(ports, flow.Dst.Port())
+			<-resume
+		},
+	})
+	fake := resolveFakeIP(t, ingress, replies, databaseName)
+	if change == expireRoute || change == renewRoute {
+		owner.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: owner.Plan().Generation, ValidUntil: clk.Now().Add(time.Minute)})
+	}
+	src := netip.MustParseAddrPort("10.8.0.2:40000")
+	for _, port := range []uint16{443, 444, 445} {
+		ingress.Outbound(tcp(src, netip.AddrPortFrom(fake, port)))
+	}
+	synctest.Wait()
+	want := []uint16{443}
+	switch change {
+	case renewRoute:
+		owner.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: owner.Plan().Generation})
+		clk.Advance(time.Minute)
+		want = append(want, 444, 445)
+	case expireRoute:
+		clk.Advance(time.Minute)
+	case "withdraw":
+		owner.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
+	case "route":
+		owner.SetClaims(splitroute.Claims{Suffix: []string{databaseName}, Include: []netip.Prefix{pfx("203.0.113.0/24")}})
+	case revokeBinding:
+		close(revoked)
+	case "retire":
+		owner.SetClaims(splitroute.Claims{})
+	case "reload":
+		if err := engine.SetPolicy(policy); err != nil {
+			t.Error(err)
+		}
+	case "detach":
+		ingress.Close()
+	case "shutdown":
+		go func() {
+			if err := engine.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		select {
+		case <-engine.Done():
+			t.Error("engine closed before the callback returned")
+		default:
+		}
+	case "sweep":
+		clk.Advance(splitroute.ConnIdleForTest)
+		synctest.Wait()
+	}
+	close(resume)
+	synctest.Wait()
+	if !slices.Equal(ports, want) {
+		t.Fatalf("forwarded ports = %v, want %v", ports, want)
+	}
 }

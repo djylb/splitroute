@@ -162,25 +162,52 @@ type connKey struct {
 	proto         uint8
 }
 
+// A forwardState is shared by packets validated under the same owner
+// route. Under m.mu, discard it whenever the epoch, route or membership
+// of a queued flow can change. A new pointer distinguishes even a route
+// withdrawn and restored with the same deadline.
+type forwardState struct {
+	validUntil time.Time
+	epoch      uint64
+}
+
 type fakePacket struct {
 	flow  *connVal
+	state *forwardState
 	data  []byte
-	epoch uint64
+}
+
+// Only call after forwardFake has verified the flow and IPv4 route.
+func (a *Attachment) forwardStateLocked() *forwardState {
+	state := a.fwdState.Load()
+	if state == nil {
+		state = &forwardState{epoch: a.m.epoch, validUntil: a.receipts[0].receipt.ValidUntil}
+		a.fwdState.Store(state)
+	}
+	return state
+}
+
+func (a *Attachment) validForward(packet fakePacket, now time.Time) bool {
+	s, v := packet.state, packet.flow
+	if a.fwdState.Load() == s {
+		// forwardFake checked the route and maps under m.mu. Cancellation,
+		// loop detection, revocation and time can change independently.
+		return a.active() && v.entry.authorized() && (s.validUntil.IsZero() || now.Before(s.validUntil)) && v.ingress.active()
+	}
+	// Another flow may have changed, or a new receipt may still cover us.
+	m := a.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return a.currentLocked(s.epoch) && m.validFakeFlowLocked(v, now)
 }
 
 func (a *Attachment) forwardLoop(ctx context.Context) error {
-	m := a.m
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case packet := <-a.forwarding:
-			now := m.clock.Now()
-			m.mu.Lock()
-			v := packet.flow
-			valid := a.currentLocked(packet.epoch) && m.validFakeFlowLocked(v, now)
-			m.mu.Unlock()
-			if valid {
+			if a.validForward(packet, a.m.clock.Now()) {
 				a.end.OnForward(packet.data)
 			}
 		}
@@ -604,8 +631,15 @@ func (m *Engine) applyLocked(s Settings, rules policyMatch, skipped map[string]b
 	return nil
 }
 
-func (m *Engine) invalidateLocked() {
+func (m *Engine) advanceEpochLocked() {
 	m.epoch++
+	for _, a := range m.ends {
+		a.fwdState.Store(nil)
+	}
+}
+
+func (m *Engine) invalidateLocked() {
+	m.advanceEpochLocked()
 	m.hosts = make(map[netip.Addr]hostRoute)
 	m.invalidateFakeLocked()
 }
@@ -639,7 +673,7 @@ func (m *Engine) reselectLocked() {
 		}
 	}
 	if m.cur != prev {
-		m.epoch++
+		m.advanceEpochLocked()
 	}
 	m.fake.Store(m.pool != nil)
 	m.hook.Store(m.needsPacketHookLocked(via))
@@ -817,6 +851,9 @@ func (m *Engine) changeBaseLocked() {
 			idx := familyIndex(f)
 			if a.routeFloor[idx] == 0 || !sameFamilyRoutes(a.plan, next, f) {
 				a.routeFloor[idx] = m.gen + 1
+				if f == IPv4 {
+					a.fwdState.Store(nil)
+				}
 			}
 		}
 		a.plan = next
@@ -1007,6 +1044,7 @@ type Attachment struct {
 	m          *Engine
 	injections chan packetInjection
 	forwarding chan fakePacket
+	fwdState   atomic.Pointer[forwardState]
 	sc         *lifecycle.Scope
 	acked      chan struct{} // closed when applied advances
 	claims     Claims
@@ -1106,6 +1144,9 @@ func (a *Attachment) Ack(f Family, receipt RouteReceipt) {
 		if f == IPv4 && m.pool != nil {
 			m.revokeFakeLocked(a)
 		}
+	}
+	if f == IPv4 {
+		a.fwdState.Store(nil)
 	}
 	state.receipt = receipt
 	if receipt.Generation != 0 {
@@ -1391,6 +1432,10 @@ func (a *Attachment) forwardFake(b []byte, key connKey, realIP, local netip.Addr
 	}
 	m.pool.touch(e, now)
 	v.used = now
+	var state *forwardState
+	if owner != a {
+		state = owner.forwardStateLocked()
+	}
 	m.mu.Unlock()
 	if !pkt.RewriteAddr(b, true, realIP) || local != key.local.Addr() && !pkt.RewriteAddr(b, false, local) {
 		return Drop
@@ -1399,7 +1444,7 @@ func (a *Attachment) forwardFake(b []byte, key connKey, realIP, local netip.Addr
 		return Pass
 	}
 	select {
-	case owner.forwarding <- fakePacket{data: slices.Clone(b), flow: v, epoch: epoch}:
+	case owner.forwarding <- fakePacket{data: slices.Clone(b), flow: v, state: state}:
 	default:
 	}
 	return Drop
@@ -1486,7 +1531,7 @@ func (a *Attachment) sweep(ctx context.Context) {
 			if now.Sub(v.used) >= connIdle {
 				delete(m.conns, k)
 				if m.forward[v.key] == v {
-					delete(m.forward, v.key)
+					m.removeForwardLocked(v)
 				}
 				v.entry.flows--
 			}
@@ -2118,7 +2163,11 @@ func (a *Attachment) currentLocked(epoch uint64) bool {
 }
 
 func (a *Attachment) liveLocked() bool {
-	return a.m.started && a.attached && a.sc.Context().Err() == nil && !a.looped.Load()
+	return a.m.started && a.attached && a.active()
+}
+
+func (a *Attachment) active() bool {
+	return a.sc.Context().Err() == nil && !a.looped.Load()
 }
 
 func (a *Attachment) isPeerLocked(addr netip.Addr) bool {
