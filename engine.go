@@ -1518,7 +1518,7 @@ func (a *Attachment) CanForward(b []byte) bool {
 func (m *Engine) validFakeFlowLocked(v *connVal, now time.Time) bool {
 	e := v.entry
 	return m.pool != nil && m.pool.byName[e.name] == e && e.authorized() && m.forward[v.key] == v &&
-		e.owner.routedLocked(IPv4, now) && v.ingress.liveLocked()
+		e.owner.routedLocked(IPv4, now) && v.ingress.liveLocked() && !e.owner.isPeerLocked(v.reverse.remote.Addr())
 }
 
 // sweep drops expired host routes and idle flows until the end stops.

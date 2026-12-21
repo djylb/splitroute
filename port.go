@@ -289,5 +289,19 @@ func (m *Engine) boundLocked(dst netip.Addr, ports []*Attachment) *Attachment {
 }
 
 func (m *Engine) isExcludedLocked(dst netip.Addr) bool {
-	return slices.ContainsFunc(m.base.Exclude, func(p netip.Prefix) bool { return p.Contains(dst) })
+	if _, peer := m.peerIPs[dst.Unmap()]; peer ||
+		slices.ContainsFunc(m.set.Exclude, func(p netip.Prefix) bool { return p.Contains(dst) }) {
+		return true
+	}
+	if len(m.rules.exclude) == 0 {
+		return false
+	}
+	if rules := m.rules.builtin; rules != nil {
+		// The compiled table preserves first-match order with longest-prefix
+		// lookup. A later broad Direct range can contain an earlier, more
+		// specific Tunnel or Reject range; flattening exclusions loses that.
+		action, matched := rules.IP(dst)
+		return matched && action == Direct
+	}
+	return slices.ContainsFunc(m.rules.exclude, func(p netip.Prefix) bool { return p.Contains(dst) })
 }

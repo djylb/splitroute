@@ -186,7 +186,7 @@ func normalizeRule(r Rule) (Rule, error) {
 		}
 	case kCIDR:
 		p, err := netip.ParsePrefix(r.Value)
-		if err != nil {
+		if err != nil || p.Addr().Is4In6() {
 			return Rule{}, fmt.Errorf("IP-CIDR value %q: %w", r.Value, errRuleCIDR)
 		}
 		r.prefix = p.Masked()

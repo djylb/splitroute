@@ -213,6 +213,11 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 	peers = slices.Compact(peers)
 	if !slices.Equal(peers, m.peers) {
 		m.peers = peers
+		// Peer exceptions apply to every port, including ports whose own
+		// route plan does not change. Recheck packets already queued there.
+		for _, a := range m.ends {
+			a.fwdState.Store(nil)
+		}
 		m.peerIPs = make(map[netip.Addr]struct{}, len(peers))
 		for _, peer := range peers {
 			ip := peer.Addr()

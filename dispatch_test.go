@@ -258,6 +258,10 @@ func checkQueuedForward(t *testing.T, change string) {
 		owner.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
 	case "route":
 		owner.SetClaims(splitroute.Claims{Suffix: []string{databaseName}, Include: []netip.Prefix{pfx("203.0.113.0/24")}})
+	case "transport":
+		if err := engine.SetTransportPeers([]netip.AddrPort{netip.MustParseAddrPort("192.0.2.20:443")}); err != nil {
+			t.Fatal(err)
+		}
 	case revokeBinding:
 		close(revoked)
 	case "retire":
