@@ -9,8 +9,10 @@ import (
 )
 
 func TestAuditDispatchHonorsEarlierSpecificRule(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"tunnel", "reject"} {
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			settings := splitroute.Settings{Rules: []string{
 				"IP-CIDR,192.0.2.0/24," + action,
 				"IP-CIDR,192.0.0.0/16,direct",
@@ -35,6 +37,7 @@ func TestAuditDispatchHonorsEarlierSpecificRule(t *testing.T) {
 }
 
 func TestAuditMappedCIDRRejected(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{
 		"IP-CIDR,::ffff:192.0.2.0/120,tunnel",
 		"IP-CIDR,::ffff:192.0.2.0/120,reject",
@@ -46,5 +49,6 @@ func TestAuditMappedCIDRRejected(t *testing.T) {
 }
 
 func TestAuditQueuedForwardAfterTransportPeerChange(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) { checkQueuedForward(t, "transport") })
 }

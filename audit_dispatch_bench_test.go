@@ -10,7 +10,8 @@ import (
 func BenchmarkAuditSelect(b *testing.B) {
 	for _, count := range []int{0, 32, 256} {
 		b.Run(fmt.Sprintf("direct_prefixes_%d", count), func(b *testing.B) {
-			rules := []string{"IP-CIDR,198.51.100.0/24,tunnel"}
+			rules := make([]string, 0, 1+count)
+			rules = append(rules, "IP-CIDR,198.51.100.0/24,tunnel")
 			for i := range count {
 				rules = append(rules, fmt.Sprintf("IP-CIDR,192.0.%d.0/24,direct", i))
 			}
