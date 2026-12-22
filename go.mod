@@ -7,7 +7,7 @@ require (
 	github.com/djylb/geomatch v0.0.0-20261221164714-1deaa65a9046
 	github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc
 	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1
-	github.com/djylb/tunx v0.0.0-20261221165216-95edd5710eec
+	github.com/djylb/tunx v0.0.0-20261222210943-d1e8bd230297
 	golang.org/x/sys v0.51.0
 )
 

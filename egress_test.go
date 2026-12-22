@@ -356,7 +356,7 @@ func checkIPv6Unreachable(t *testing.T, u []byte) {
 	if pkt.Checksum(u[40:], pkt.Pseudo6(netip.AddrFrom16([16]byte(u[8:24])), addr("fd00::2"), 58, len(u)-40)) != 0 {
 		t.Fatal("ICMPv6 checksum")
 	}
-	if b := pkt.Unreachable(u); b != nil {
+	if b := pkt.Unreachable(u, pkt.NetworkUnreachable); b != nil {
 		t.Fatal("an ICMPv6 error answered with another")
 	}
 }

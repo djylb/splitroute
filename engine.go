@@ -1339,7 +1339,7 @@ func (a *Attachment) capturesDNSLocked(dst netip.AddrPort) bool {
 
 func (a *Attachment) injectUnreachable(b []byte, epoch uint64) {
 	if a.injections != nil {
-		if u := pkt.Unreachable(b); u != nil {
+		if u := pkt.Unreachable(b, pkt.NetworkUnreachable); u != nil {
 			a.injectPacket(u, epoch)
 		}
 	}
