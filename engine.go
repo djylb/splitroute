@@ -1714,6 +1714,10 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 	if owner != nil && owner.routedLocked(f, now) {
 		version = owner.routeFloor[familyIndex(f)]
 	}
+	exchanged := owner != nil && owner.end.OnExchange != nil && x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA
+	if exchanged && version == 0 && owner.routedLocked(IPv6, now) { // either family leads to the port
+		f, version = IPv6, owner.routeFloor[familyIndex(IPv6)]
+	}
 	m.mu.Unlock()
 	if !p.claimed && m.unclaimed != nil {
 		if r, ok := m.unclaimed(q); ok {
@@ -1730,6 +1734,9 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 		return reply(x, code, nil)
 	}
 	if x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA {
+		if exchanged && (p.exit || protected && (p.external || p.mode == DNSFakeIP)) {
+			return owner.answerExchanged(ctx, q, x, p, f, version)
+		}
 		return reply(x, dnsx.RCodeOK, nil)
 	}
 	if protected && p.mode == DNSFakeIP {

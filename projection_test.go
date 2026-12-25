@@ -46,7 +46,7 @@ func TestExplicitExitOverridesClaims(t *testing.T) {
 		labPackets, replies := make(chan []byte, 4), make(chan []byte, 4)
 		exit := attachDispatchPort(t, engine, sc, splitroute.Port{Name: exitPort, OnInject: func(b []byte) { replies <- b }})
 		home := attachDispatchPort(t, engine, sc, splitroute.Port{Name: "home", OnResolve: resolve,
-			Claims: splitroute.Claims{Suffix: []string{"corp.example"}, Reach: []netip.Prefix{pfx("10.60.1.0/24")}}})
+			Claims: splitroute.Claims{Suffix: []string{corpSuffix}, Reach: []netip.Prefix{pfx("10.60.1.0/24")}}})
 		lab := attachDispatchPort(t, engine, sc, splitroute.Port{Name: labPort, OnResolve: resolve,
 			OnForward: func(b []byte) { labPackets <- slices.Clone(b) }})
 		ports := []*splitroute.Attachment{exit, home, lab}

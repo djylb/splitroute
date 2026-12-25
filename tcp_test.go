@@ -32,7 +32,7 @@ func TestTCPDNSRedirectBothFamilies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			m, port, injected := newTCPDNSTest(t, splitroute.Config{
-				Policy:  splitroute.Settings{Exit: "egress", Rules: []string{rejectAll}},
+				Policy:  splitroute.Settings{Exit: egressPort, Rules: []string{rejectAll}},
 				OnGuard: new(fakeGuard).callback(),
 			})
 			from, to := netip.MustParseAddrPort(test.from), netip.MustParseAddrPort(test.to)
@@ -105,6 +105,11 @@ func TestTCPDNSConfiguredEndpoints(t *testing.T) {
 
 func newTCPDNSTest(t *testing.T, cfg splitroute.Config) (*splitroute.Engine, *splitroute.Attachment, <-chan []byte) {
 	t.Helper()
+	return newTCPDNSPort(t, cfg, nil)
+}
+
+func newTCPDNSPort(t *testing.T, cfg splitroute.Config, exchange splitroute.ExchangeFunc) (*splitroute.Engine, *splitroute.Attachment, <-chan []byte) {
+	t.Helper()
 	sc := lifecycle.New(t.Context(), lifecycle.CancelOnError())
 	t.Cleanup(func() { sc.Close(nil); <-sc.Finished() })
 	cfg.OnListenTCP = func(ctx context.Context) (net.Listener, error) {
@@ -118,7 +123,7 @@ func newTCPDNSTest(t *testing.T, cfg splitroute.Config) (*splitroute.Engine, *sp
 		t.Fatal(err)
 	}
 	injected := make(chan []byte, 2)
-	port, err := m.Attach(sc, splitroute.Port{Name: "egress", OnInject: func(b []byte) { injected <- b }})
+	port, err := m.Attach(sc, splitroute.Port{Name: egressPort, OnExchange: exchange, OnInject: func(b []byte) { injected <- b }})
 	if err != nil {
 		t.Fatal(err)
 	}

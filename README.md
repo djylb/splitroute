@@ -18,6 +18,10 @@ DNS replies for tunneled destinations wait for route readback.
   publish the host's declaration sequence with `Engine.SetOrder`.
   The exit carries the default routes. The policy owner also carries DNS
   listener addresses and the fake-IP pool route.
+- `Port.OnResolve` supplies addresses, which are matched, mapped and routed.
+  The optional `Port.OnExchange` answers questions for other records, such as MX,
+  TXT and HTTPS, with whole DNS messages. Addresses and address hints are taken
+  out of its answers. Without it these questions get an empty answer.
 - A device with one attachment applies `Attachment.Plan` on each
   `Attachment.Watch` callback. The owner of a shared device uses
   `Engine.Watch` and applies a single `Engine.DevicePlan(ports...)`.

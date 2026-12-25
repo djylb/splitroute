@@ -109,7 +109,7 @@ func TestSharedDeviceFakeIPBindingAndWithdrawal(t *testing.T) {
 		packets, replies := make(chan []byte, 4), make(chan []byte, 4)
 		exit := attachDispatchPort(t, engine, sc, splitroute.Port{Name: exitPort, OnInject: func(b []byte) { replies <- b }})
 		second := attachDispatchPort(t, engine, sc, splitroute.Port{Name: secondPort,
-			Claims: splitroute.Claims{Suffix: []string{"example", "corp.example"}},
+			Claims: splitroute.Claims{Suffix: []string{"example", corpSuffix}},
 			OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
 				return []netip.Addr{addr("192.0.2.30")}, time.Minute, nil
 			},

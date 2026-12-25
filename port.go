@@ -131,6 +131,11 @@ const (
 // ResolveFunc resolves a name and returns addresses and their upstream TTL.
 type ResolveFunc func(context.Context, string) ([]netip.Addr, time.Duration, error)
 
+// ExchangeFunc sends one DNS query message and returns the whole response,
+// whose ID and question must be those of the query. It retries a truncated
+// response over TCP itself and must not keep or change the query.
+type ExchangeFunc func(ctx context.Context, query []byte) ([]byte, error)
+
 // Port connects an attachment to a packet device and its route installer.
 // Watch for plans and push per-family RouteReceipts through Attachment.Ack,
 // including when readiness or verification is lost. Acknowledge the generation
@@ -146,6 +151,12 @@ type Port struct {
 	// Omit it when the ports share all local addresses.
 	OnSource  func(netip.Addr) netip.Addr
 	OnResolve ResolveFunc
+	// OnExchange answers questions for other records than addresses where
+	// OnResolve answers those for addresses. Only the records of the answer
+	// are passed on, without addresses: a client asks for them on its own, so
+	// that they are mapped and routed. A failure is SERVFAIL. Without it these
+	// questions get an empty answer.
+	OnExchange ExchangeFunc
 	// OnInject writes a packet back into the device from an attachment worker.
 	// Calls may overlap. Queued packet rewrites are dropped if the device falls behind.
 	OnInject func([]byte)
