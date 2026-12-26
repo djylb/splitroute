@@ -1,76 +1,78 @@
 # splitroute
 
-A device-independent routing engine for IP packets. The engine compiles
-ordered domain and IP rules, intercepts UDP and TCP DNS, translates fake IPv4
-addresses, and manages the policy for a selected egress. Real-address
-DNS replies for tunneled destinations wait for route readback.
+**Decides for a VPN or tunnel program which traffic goes into the tunnel and which stays outside, by domain name or address.**
 
-- `Compile` parses domain, CIDR, geodata and catch-all rules.
-- `New`, `Start` and `SetPolicy` manage a policy over its lifetime.
-- Set `Settings.DNSListen` to the IP and port pairs that accept TCP and UDP
-  DNS queries. An empty list selects port 53 on the first usable pool address.
-  `Settings.DNSEndpoints()` returns the effective list. `Plan.DNS` lists each
-  address once for device configuration. Check address availability on the
-  host before applying the policy.
-- `Attach` connects a port with a logical route plan, DNS resolution, and
-  packet hooks. Supply its authorized prefixes, local includes, and DNS
-  suffixes in `Port.Claims`. Replace authorization with `SetClaims` and
-  publish the host's declaration sequence with `Engine.SetOrder`.
-  The exit carries the default routes. The policy owner also carries DNS
-  listener addresses and the fake-IP pool route.
-- `Port.OnResolve` supplies addresses, which are matched, mapped and routed.
-  The optional `Port.OnExchange` answers questions for other records, such as MX,
-  TXT and HTTPS, with whole DNS messages. Addresses and address hints are taken
-  out of its answers. Without it these questions get an empty answer.
-- A device with one attachment applies `Attachment.Plan` on each
-  `Attachment.Watch` callback. The owner of a shared device uses
-  `Engine.Watch` and applies a single `Engine.DevicePlan(ports...)`.
-  `Plan.Routes` includes each prefix once. Report its verified generation
-  to each participating attachment with `Ack` per family. Publish a zero
-  generation when verification is withdrawn. Existing readback continues
-  to cover unchanged routes as new plans arrive.
-- For a shared device, `Engine.Select` chooses the attachment by longest
-  prefix, then declaration order, with the exit as the default. A rule that
-  names a port as `Decision.Exit` overrides claims: a matcher implementing
-  `ExitPrefixer` lists its prefixes, which that port carries as
-  `Plan.Bound` and wins ahead of other claims. Feed the packet to the
-  selected attachment's `Outbound` hook.
-- A fake address is bound when resolved. A rule's `Decision.Exit` selects
-  the named port first. Otherwise the longest authorized suffix selects
-  the port, with declaration order deciding ties and the exit
-  handling names outside the authorized suffixes. A host with an existing
-  suffix authority can supply `Config.OnDNSOwner` and its revocation
-  signal. `Outbound` consumes translated packets for another port, and
-  that port's `OnForward` sends them. For separate interfaces, `OnSource`
-  selects a verified local address for the redirected packet. Apply the
-  `Inbound` verdict too so replies translated for another ingress and
-  replies to withdrawn flows are consumed. Removing a binding invalidates
-  its cached addresses and flows.
-- `Config.OnListenTCP` opens an unmarked wildcard TCP listener. It must
-  share the device's network namespace so its synthetic-peer route
-  returns replies through the packet hook. The kernel manages TCP and the
-  listener applies the same DNS policy as UDP. Reserve the IPv6 peer address
-  for this use or set `Settings.TCPSource6` to a dedicated address.
-- `SetEgress` selects a named device with `ChoiceUse`, disables egress with
-  `ChoiceOff`, or returns to policy with `ChoicePolicy`. Supply DNS capture
-  and kill-switch operations through `OnGuard`. Use `OnClaim` to acquire
-  exclusive ownership and recover stale rules from the same instance.
-- `SetTransportPeers` publishes physical-path exceptions with the route
-  plan. Reconcile these exceptions with the guard before acknowledging a
-  plan. Bind the transport and local DNS sockets to the physical path.
-  Call `ReportLoop` if the platform observes the tunnel as the outgoing
-  interface for a transport connection.
+"Only `*.office.example` through the VPN" sounds simple, but packets carry addresses, not names. To route by name, a program has to see the DNS answer, and the route has to be there before the first connection. splitroute does this part between the packet device and the tunnel.
 
-```go
-rules, err := splitroute.Compile(splitroute.RulesConfig{
-    Rules: []string{"DOMAIN-SUFFIX,office.test,tunnel", "MATCH,direct"},
-})
-if err != nil {
-    return err
-}
-action, matched := rules.Name("build.office.test")
+Use it when:
+
+- your VPN client should tunnel some domains or networks and leave the rest on the normal connection;
+- several tunnels are open at once and each serves its own domains and prefixes;
+- all traffic goes through one exit, a few names excepted, and nothing may leak if the exit fails.
+
+It is not a VPN and not a device driver: you bring the device, the tunnel and the code that installs routes ([tunx](https://github.com/djylb/tunx) has devices and routes). If a fixed list of prefixes is enough, plain routes do it without an engine in the packet path.
+
+What sets it apart from adding routes for resolved names:
+
+- An answer that needs a route is held until you confirm that the route is installed, so the first connection does not miss the tunnel.
+- With fake addresses, two names on the same server address can take different ways.
+- It catches DNS over UDP and TCP in the packets themselves and applies the same rules to both.
+- It opens no device and touches no system setting, so all of it can be tested without privileges.
+
+```sh
+go get github.com/djylb/splitroute
 ```
 
-Run the complete example and packet-path tests with `go test -race ./...`.
-Keep callbacks short and have resolver callbacks honor context
-cancellation so detaching the device can promptly release its workers.
+Requires Go 1.27.3.
+
+## Example
+
+An engine with three rules and one tunnel, which is allowed to serve the office network and its names:
+
+```go
+func openOffice(scope *lifecycle.Scope, resolve splitroute.ResolveFunc) (*splitroute.Attachment, error) {
+	engine, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{
+		DNS: splitroute.DNSReal,
+		Rules: []string{
+			"DOMAIN-SUFFIX,office.example,tunnel",
+			"IP-CIDR,192.0.2.0/24,tunnel",
+			"MATCH,direct",
+		},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if err = engine.Start(scope, splitroute.StartOptions{}); err != nil {
+		return nil, err
+	}
+	return engine.Attach(scope, splitroute.Port{
+		Name:      "office",
+		OnResolve: resolve, // asks the DNS server behind the tunnel
+		Claims: splitroute.Claims{
+			Reach:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+			Suffix: []string{"office.example"},
+		},
+	})
+}
+```
+
+Then connect the attachment to your device:
+
+1. In the callback of `Watch`, install the routes of `Plan()`, read them back and report the result with `Ack`.
+2. Give every packet from the device to `Outbound`, and every packet for the device to `Inbound`. Send it on only if the verdict is `Pass`.
+
+The [package documentation](https://pkg.go.dev/github.com/djylb/splitroute) goes through this in detail, also for several tunnels on one device.
+
+## Good to know
+
+- Rules are tried in order, the first match wins. A tunnel that is not the exit gets only what its `Claims` allow, or what a rule assigns to it by name.
+- Exclude the connections of the tunnel itself: bind them to the physical interface and name their peers with `SetTransportPeers`. Otherwise the tunnel runs into itself.
+- Acknowledge only what you have read back. Generation zero says that the routes are gone.
+- Callbacks have to return soon, and resolvers must honor their context.
+- The kill switch works through the guard that you supply with `OnGuard`; without one there is none.
+
+See the [API reference](https://pkg.go.dev/github.com/djylb/splitroute) for the rest.
+
+## License
+
+[Apache-2.0](LICENSE)

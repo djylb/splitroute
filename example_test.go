@@ -1,15 +1,58 @@
+//nolint:wrapcheck // Plain errors keep the examples short.
 package splitroute_test
 
 import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/djylb/lifecycle"
 
 	"github.com/djylb/splitroute"
 )
+
+func openOffice(scope *lifecycle.Scope, resolve splitroute.ResolveFunc) (*splitroute.Attachment, error) {
+	engine, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{
+		DNS: splitroute.DNSReal,
+		Rules: []string{
+			"DOMAIN-SUFFIX,office.example,tunnel",
+			"IP-CIDR,192.0.2.0/24,tunnel",
+			matchDirectRule,
+		},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if err = engine.Start(scope, splitroute.StartOptions{}); err != nil {
+		return nil, err
+	}
+	return engine.Attach(scope, splitroute.Port{
+		Name:      officePort,
+		OnResolve: resolve, // asks the DNS server behind the tunnel
+		Claims: splitroute.Claims{
+			Reach:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+			Suffix: []string{"office.example"},
+		},
+	})
+}
+
+// One tunnel serves the office network and its names.
+func Example() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
+	defer func() { scope.Close(nil); <-scope.Finished() }()
+	port, err := openOffice(scope, func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, time.Minute, nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(slices.Contains(port.Plan().Routes(), netip.MustParsePrefix("192.0.2.0/24")))
+	// Output: true
+}
 
 func ExampleCompile() {
 	rules, err := splitroute.Compile(splitroute.RulesConfig{
