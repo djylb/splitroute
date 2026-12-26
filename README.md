@@ -30,30 +30,33 @@ Requires Go 1.27.3.
 An engine with three rules and one tunnel, which is allowed to serve the office network and its names:
 
 ```go
-func openOffice(scope *lifecycle.Scope, resolve splitroute.ResolveFunc) (*splitroute.Attachment, error) {
-	engine, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{
-		DNS: splitroute.DNSReal,
-		Rules: []string{
-			"DOMAIN-SUFFIX,office.example,tunnel",
-			"IP-CIDR,192.0.2.0/24,tunnel",
-			"MATCH,direct",
-		},
-	}})
-	if err != nil {
-		return nil, err
-	}
-	if err = engine.Start(scope, splitroute.StartOptions{}); err != nil {
-		return nil, err
-	}
-	return engine.Attach(scope, splitroute.Port{
-		Name:      "office",
-		OnResolve: resolve, // asks the DNS server behind the tunnel
-		Claims: splitroute.Claims{
-			Reach:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
-			Suffix: []string{"office.example"},
-		},
-	})
+scope := lifecycle.New(ctx, lifecycle.CancelOnError())
+engine, err := splitroute.New(splitroute.Config{Policy: splitroute.Settings{
+	DNS: splitroute.DNSReal,
+	Rules: []string{
+		"DOMAIN-SUFFIX,office.example,tunnel",
+		"IP-CIDR,192.0.2.0/24,tunnel",
+		"MATCH,direct",
+	},
+}})
+if err != nil {
+	panic(err)
 }
+if err = engine.Start(scope, splitroute.StartOptions{}); err != nil {
+	panic(err)
+}
+port, err := engine.Attach(scope, splitroute.Port{
+	Name:      "office",
+	OnResolve: resolve, // asks the DNS server behind the tunnel
+	Claims: splitroute.Claims{
+		Reach:  []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		Suffix: []string{"office.example"},
+	},
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(slices.Contains(port.Plan().Routes(), netip.MustParsePrefix("192.0.2.0/24"))) // true
 ```
 
 Then connect the attachment to your device:
