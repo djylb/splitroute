@@ -32,7 +32,7 @@ func TestNativeTransportAdmission(t *testing.T) {
 	}
 	defer release()
 	peer := netip.MustParseAddrPort("192.0.2.10:443")
-	if opErr := routedrv.SetTransportPeers(cfg, []netip.AddrPort{peer}); opErr != nil {
+	if opErr := routedrv.UpdatePolicy(cfg, tunx.RoutePolicy{TransportPeers: []netip.AddrPort{peer}}); opErr != nil {
 		t.Fatal(opErr)
 	}
 	uplink, err := routedrv.TransportInterface(cfg, peer.Addr())
@@ -49,7 +49,7 @@ func TestNativeTransportAdmission(t *testing.T) {
 	if err := pc.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := routedrv.SetTransportPeers(cfg, nil); err != nil {
+	if err := routedrv.UpdatePolicy(cfg, tunx.RoutePolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("claimed policy accepted peer before opening a socket bound to interface %d", uplink)
