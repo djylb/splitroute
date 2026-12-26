@@ -3,11 +3,11 @@ module github.com/djylb/splitroute
 go 1.27.3
 
 require (
-	github.com/djylb/dnsx v0.0.0-20261225174652-89b7a47cad05
-	github.com/djylb/geomatch v0.0.0-20261222064922-39b6e8a8c0d3
-	github.com/djylb/lifecycle v0.0.0-20261225174533-383341ccafd1
-	github.com/djylb/timeshim v0.0.0-20261225173207-65a8d66db61f
-	github.com/djylb/tunx v0.0.0-20261225174605-abc75bd24653
+	github.com/djylb/dnsx v0.0.0-20261226214450-682b8c5fd5a2
+	github.com/djylb/geomatch v0.0.0-20261226214153-7736882ed9dd
+	github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721
+	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86
+	github.com/djylb/tunx v0.0.0-20261226214339-fba54ad63239
 	golang.org/x/sys v0.51.0
 )
 
