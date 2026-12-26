@@ -1711,12 +1711,15 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 		owner = a
 	}
 	var version uint64
-	if owner != nil && owner.routedLocked(f, now) {
-		version = owner.routeFloor[familyIndex(f)]
-	}
-	exchanged := owner != nil && owner.end.OnExchange != nil && x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA
-	if exchanged && version == 0 && owner.routedLocked(IPv6, now) { // either family leads to the port
-		f, version = IPv6, owner.routeFloor[familyIndex(IPv6)]
+	exchanged := false
+	if owner != nil {
+		if owner.routedLocked(f, now) {
+			version = owner.routeFloor[familyIndex(f)]
+		}
+		exchanged = owner.end.OnExchange != nil && x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA
+		if exchanged && version == 0 && owner.routedLocked(IPv6, now) { // either family leads to the port
+			f, version = IPv6, owner.routeFloor[familyIndex(IPv6)]
+		}
 	}
 	m.mu.Unlock()
 	if !p.claimed && m.unclaimed != nil {
