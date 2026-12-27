@@ -258,6 +258,8 @@ func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harn
 			return []netip.Addr{addr("192.0.2.1"), addr("2001:db8::1")}, time.Minute, nil
 		case "secret.corp.lan":
 			return nil, 0, splitroute.ErrRefused
+		case "gone.corp.lan":
+			return nil, 0, &net.DNSError{Name: name, IsNotFound: true}
 		}
 		return nil, 0, errUnknownName
 	}
@@ -435,6 +437,10 @@ func checkFakeIPDNSDecisions(t *testing.T, h *harness) {
 	}
 	if rc, _ := h.ask(t, "secret.corp.lan", dnsx.TypeA); rc != dnsx.RCodeRefused {
 		t.Fatalf("scope denied: %v", rc)
+	}
+	<-h.asked
+	if rc, _ := h.ask(t, "gone.corp.lan", dnsx.TypeA); rc != dnsx.RCodeNXDomain {
+		t.Fatalf("missing name: %v", rc)
 	}
 	<-h.asked
 }

@@ -2023,9 +2023,17 @@ func (a *Attachment) resolveExit(ctx context.Context, name string) ([]netip.Addr
 		if errors.Is(err, ErrRefused) {
 			return nil, 0, dnsx.RCodeRefused
 		}
-		return nil, 0, dnsx.RCodeServFail
+		return nil, 0, failureCode(err)
 	}
 	return addrs, clampTTL(ttl), 0
+}
+
+// failureCode is the answer to a client for a failed resolution.
+func failureCode(err error) dnsx.RCode {
+	if de, ok := errors.AsType[*net.DNSError](err); ok && de.IsNotFound {
+		return dnsx.RCodeNXDomain
+	}
+	return dnsx.RCodeServFail
 }
 
 // local resolves name with the host's resolver (physically bound sockets: never
@@ -2038,14 +2046,10 @@ func (a *Attachment) local(parent context.Context, name string) ([]netip.Addr, d
 	}
 	addrs, _, err := a.m.local(ctx, name)
 	if err = errors.Join(err, ctx.Err()); err != nil {
-		var de *net.DNSError
-		if errors.As(err, &de) && de.IsNotFound {
-			return nil, dnsx.RCodeNXDomain
-		}
 		if ctx.Err() != nil && parent.Err() == nil {
 			a.m.log.Warn("splitroute: the host's resolver did not answer; it must not point at the engine DNS address", "name", name)
 		}
-		return nil, dnsx.RCodeServFail
+		return nil, failureCode(err)
 	}
 	addrs = slices.Clone(addrs)
 	for i := range addrs {

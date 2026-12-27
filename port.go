@@ -129,6 +129,7 @@ const (
 )
 
 // ResolveFunc resolves a name and returns addresses and their upstream TTL.
+// A net.DNSError with IsNotFound answers that the name does not exist.
 type ResolveFunc func(context.Context, string) ([]netip.Addr, time.Duration, error)
 
 // ExchangeFunc sends one DNS query message and returns the whole response,
