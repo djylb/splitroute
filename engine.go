@@ -48,8 +48,7 @@ const (
 	routeWait = time.Second
 )
 
-// Safety bounds (not tunables): concurrent DNS answers in flight, and the
-// real-mode host routes held (one kernel route each).
+// Defaults for DNS concurrency and real-mode host routes.
 const (
 	maxInflight = 256
 	maxHosts    = 65536
@@ -85,8 +84,10 @@ type Config struct {
 	OnListenTCP     func(context.Context) (net.Listener, error)
 	PrivatePrefixes []netip.Prefix
 	Policy          Settings
-	MaxInflight     int
-	MaxHostRoutes   int
+	// MaxInflight limits concurrent DNS queries. Zero selects 256.
+	MaxInflight int
+	// MaxHostRoutes limits real-mode host routes. Zero selects 65536.
+	MaxHostRoutes int
 }
 
 // StartOptions restore state before host routing is enabled.
@@ -495,8 +496,8 @@ func (m *Engine) Err() error {
 	}
 }
 
-// SetPolicy applies new settings (a reload): the plan follows at once; the
-// fake-ip mappings stay unless the DNS mode or pool changes. A new fake-IP
+// SetPolicy applies new settings (a reload): the new plan takes effect at once.
+// Existing fake addresses retire even when the pool stays the same. A new fake-IP
 // pool with a CursorStore loads and reserves its cursor before publication;
 // updates that keep the pool do not access the store.
 func (m *Engine) SetPolicy(s Settings) error {
@@ -1199,7 +1200,7 @@ func (a *Attachment) advance(gen uint64) {
 }
 
 // waitAttempt waits for the device to process gen or for the query deadline.
-func (a *Attachment) waitAttempt(gen uint64) {
+func (a *Attachment) waitAttempt(ctx context.Context, gen uint64) {
 	t := timeshim.NewTimer(a.m.clock, routeWait)
 	defer t.Stop()
 	for a.attempted.Load() < gen {
@@ -1216,7 +1217,7 @@ func (a *Attachment) waitAttempt(gen uint64) {
 		case <-ch:
 		case <-t.C:
 			return
-		case <-a.sc.Done():
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -1550,7 +1551,7 @@ func (a *Attachment) sweep(ctx context.Context) {
 }
 
 // answerAsync answers the DNS question in b on its own goroutine (the
-// resolution may take a round trip); beyond maxInflight it is dropped
+// resolution may take a round trip); beyond MaxInflight it is dropped
 // (the client retries).
 func (a *Attachment) answerAsync(b []byte, epoch uint64) {
 	if a.end.OnInject == nil {
@@ -1652,6 +1653,13 @@ func (a *Attachment) answer(ctx context.Context, q []byte, epoch uint64) dnsResp
 	return a.answerQuery(ctx, q, x, policy)
 }
 
+type cancelLookup context.CancelFunc
+
+func (cancel cancelLookup) Close() error {
+	cancel()
+	return nil
+}
+
 type dnsBinding struct {
 	done        <-chan struct{}
 	declaration string
@@ -1735,6 +1743,17 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 	}
 	if code := owner.dnsDecisionCode(d, version); code != 0 {
 		return reply(x, code, nil)
+	}
+	if owner != a {
+		// A query crossing ports ends when either attachment leaves.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		remove, err := owner.sc.Add(cancelLookup(cancel))
+		if err != nil {
+			return reply(x, dnsx.RCodeServFail, nil)
+		}
+		defer remove()
 	}
 	if x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA {
 		if exchanged && (p.exit || protected && (p.external || p.mode == DNSFakeIP)) {
@@ -1871,7 +1890,7 @@ func (a *Attachment) answerResolved(ctx context.Context, x dnsx.Query, p dnsPoli
 	if !remote {
 		version = 0
 	}
-	hosts, gen := a.routeHosts(matches.routed, p.epoch, x.Name, version)
+	hosts, gen := a.routeHosts(ctx, matches.routed, p.epoch, x.Name, version)
 	records := addressRecords(x, append(matches.direct, hosts...), ttl)
 	r := routeReply(x, records, max(gen, version))
 	r.hosts, r.name, r.owner = hosts, x.Name, a
@@ -1969,11 +1988,7 @@ func (a *Attachment) resolveFakeLocked(ctx context.Context, p *fakePool, e *fake
 	if fresh {
 		return fakeResolution{resolved: true, ttl: left}
 	}
-	resolveCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(a.sc.Context(), cancel) //nolint:contextcheck // the attachment's end also cancels the request's lookup
-	defer stop()
-	addrs, ttl, code := a.resolveExit(resolveCtx, x.Name)
+	addrs, ttl, code := a.resolveExit(ctx, x.Name)
 	var matches dnsMatches
 	if code == 0 {
 		matches = a.matchDNSAddresses(x, policy, first, addrs, version, true)
@@ -2060,7 +2075,7 @@ func (a *Attachment) local(parent context.Context, name string) ([]netip.Addr, d
 
 // routeHosts holds host routes into the device for addrs (real mode
 // tunnel names) and waits until they are installed.
-func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64, name string, version uint64) ([]netip.Addr, uint64) {
+func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch uint64, name string, version uint64) ([]netip.Addr, uint64) {
 	m := a.m
 	now := m.clock.Now()
 	m.mu.Lock()
@@ -2077,7 +2092,7 @@ func (a *Attachment) routeHosts(addrs []netip.Addr, epoch uint64, name string, v
 	pending := a.receiptLocked(f, now).Generation < needed
 	m.mu.Unlock()
 	if pending {
-		a.waitAttempt(needed)
+		a.waitAttempt(ctx, needed)
 	}
 	now = m.clock.Now()
 	m.mu.Lock()

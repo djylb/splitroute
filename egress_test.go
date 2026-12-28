@@ -592,8 +592,8 @@ func attemptUnverifiedHostRoute(t *testing.T, m *splitroute.Engine, a *splitrout
 	epoch := splitroute.EpochForTest(m)
 	host := addr("192.0.2.81")
 	got := make(chan []netip.Addr, 1)
-	if err := sc.Go("test.route", func(context.Context) error {
-		routes, _ := splitroute.RouteHostsForTest(a, []netip.Addr{host}, epoch)
+	if err := sc.Go("test.route", func(worker context.Context) error {
+		routes, _ := splitroute.RouteHostsForTest(worker, a, []netip.Addr{host}, epoch)
 		got <- routes
 		return nil
 	}); err != nil {
@@ -621,11 +621,11 @@ func attemptUnverifiedHostRoute(t *testing.T, m *splitroute.Engine, a *splitrout
 func checkReadbackAfterHostRoute(t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, policy splitroute.Settings, original, updated, epoch uint64, host netip.Addr, v6 []byte) {
 	t.Helper()
 	a.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: updated})
-	if routes, _ := splitroute.RouteHostsForTest(a, []netip.Addr{host}, epoch); !slices.Equal(routes, []netip.Addr{host}) {
+	if routes, _ := splitroute.RouteHostsForTest(t.Context(), a, []netip.Addr{host}, epoch); !slices.Equal(routes, []netip.Addr{host}) {
 		t.Fatalf("verified host route missing: %v", routes)
 	}
 	a.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: original})
-	if routes, _ := splitroute.RouteHostsForTest(a, []netip.Addr{host}, epoch); len(routes) != 1 {
+	if routes, _ := splitroute.RouteHostsForTest(t.Context(), a, []netip.Addr{host}, epoch); len(routes) != 1 {
 		t.Fatal("stale acknowledgement replaced newer readback")
 	}
 	a.Ack(splitroute.IPv4, splitroute.RouteReceipt{})

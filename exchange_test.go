@@ -264,3 +264,30 @@ func TestExchangeLargeAnswer(t *testing.T) {
 		t.Fatalf("over TCP: %+v", got)
 	}
 }
+
+func TestExchangeOwnerWithdrawal(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		engine, sc := startDispatchEngine(t, splitroute.Settings{Exit: exitPort, DNS: splitroute.DNSFakeIP, Rules: []string{matchTunnelRule}})
+		ingress := attachDispatchPort(t, engine, sc, splitroute.Port{Name: exitPort, OnInject: func([]byte) {}})
+		var lookup <-chan struct{}
+		owner := attachDispatchPort(t, engine, sc, splitroute.Port{Name: firstPort, Claims: splitroute.Claims{Suffix: []string{corpSuffix}},
+			OnExchange: func(ctx context.Context, _ []byte) ([]byte, error) {
+				lookup = ctx.Done()
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}})
+		ingress.Outbound(query(mailName, typeTXT))
+		synctest.Wait()
+		if lookup == nil {
+			t.Fatal("exchange did not start")
+		}
+		owner.Close()
+		synctest.Wait()
+		select {
+		case <-lookup:
+		default:
+			t.Fatal("exchange still running after owner withdrawal")
+		}
+	})
+}
