@@ -606,7 +606,7 @@ func attemptUnverifiedHostRoute(t *testing.T, m *splitroute.Engine, a *splitrout
 	if updated <= original || packetVerdict(a.Outbound(v6)) != splitroute.Pass || m.Exits().State != splitroute.ExitUp {
 		t.Fatalf("host route invalidated existing routes at generation %d", updated)
 	}
-	splitroute.AdvanceForTest(a, updated)
+	splitroute.AdvanceForTest(a, splitroute.IPv4, updated)
 	select {
 	case routes := <-got:
 		if len(routes) != 0 {

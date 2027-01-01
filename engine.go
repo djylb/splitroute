@@ -1088,13 +1088,13 @@ type Attachment struct {
 	forwarding chan fakePacket
 	fwdState   atomic.Pointer[forwardState]
 	sc         *lifecycle.Scope
-	acked      chan struct{} // closed when applied advances
+	acked      chan struct{} // closed when the device state changes
 	claims     Claims
 	end        Port
 	receipts   [2]routeReadback // guarded by the engine state lock
 	plan       Plan
 	routeFloor [2]uint64
-	attempted  atomic.Uint64 // latest generation processed by the device watcher
+	attempted  [2]atomic.Uint64 // latest generation processed by the device, by family
 	ack        sync.Mutex
 	looped     atomic.Bool
 	attached   bool // guarded by the engine lock
@@ -1134,7 +1134,8 @@ func (a *Attachment) Watch(ctx context.Context, onChange func()) {
 		ch, gen := a.m.chg, a.m.gen
 		a.m.mu.Unlock()
 		onChange() // reads the plan of gen or later
-		a.advance(gen)
+		a.advance(IPv4, gen)
+		a.advance(IPv6, gen)
 		select {
 		case <-ctx.Done():
 			return
@@ -1149,8 +1150,15 @@ func (a *Attachment) Watch(ctx context.Context, onChange func()) {
 }
 
 type routeReadback struct {
-	receipt RouteReceipt
-	latest  uint64
+	receipt  RouteReceipt
+	latest   uint64
+	reported bool
+}
+
+// unavailable tells a family which the device reported as down from one it
+// has not reported yet or can reach without verified routes.
+func (r *routeReadback) unavailable() bool {
+	return r.reported && (r.receipt.Err != nil || r.receipt.Generation == 0 && !r.receipt.Ready)
 }
 
 // Ack publishes a family's latest readiness and route readback. Serialize
@@ -1190,9 +1198,11 @@ func (a *Attachment) Ack(f Family, receipt RouteReceipt) {
 	if f == IPv4 {
 		a.fwdState.Store(nil)
 	}
-	state.receipt = receipt
+	state.receipt, state.reported = receipt, true
 	if receipt.Generation != 0 {
-		a.advance(receipt.Generation)
+		a.advance(f, receipt.Generation)
+	} else {
+		a.wake()
 	}
 }
 
@@ -1216,13 +1226,19 @@ func (a *Attachment) readyLocked(f Family, now time.Time) bool {
 	return r.Ready || r.Generation != 0
 }
 
-// advance wakes queries after the installation attempt for gen. The device owns the readback result.
-func (a *Attachment) advance(gen uint64) {
-	for prev := a.attempted.Load(); prev < gen; prev = a.attempted.Load() {
-		if a.attempted.CompareAndSwap(prev, gen) {
+// advance wakes queries of f after the installation attempt for gen. The device owns the readback result.
+func (a *Attachment) advance(f Family, gen uint64) {
+	attempted := &a.attempted[familyIndex(f)]
+	for prev := attempted.Load(); prev < gen; prev = attempted.Load() {
+		if attempted.CompareAndSwap(prev, gen) {
 			break
 		}
 	}
+	a.wake()
+}
+
+// wake lets waiting queries look at the device state again.
+func (a *Attachment) wake() {
 	a.ack.Lock()
 	if a.acked != nil {
 		close(a.acked)
@@ -1231,18 +1247,27 @@ func (a *Attachment) advance(gen uint64) {
 	a.ack.Unlock()
 }
 
-// waitAttempt waits for the device to process gen or for the query deadline.
-func (a *Attachment) waitAttempt(ctx context.Context, gen uint64) {
+// waitAttempt waits until the device processed gen for f or reports f as
+// unavailable, or for the query deadline.
+func (a *Attachment) waitAttempt(ctx context.Context, f Family, gen uint64) {
+	done := func() bool {
+		if a.attempted[familyIndex(f)].Load() >= gen {
+			return true
+		}
+		a.m.mu.Lock()
+		defer a.m.mu.Unlock()
+		return a.receipts[familyIndex(f)].unavailable()
+	}
 	t := timeshim.NewTimer(a.m.clock, routeWait)
 	defer t.Stop()
-	for a.attempted.Load() < gen {
+	for !done() {
 		a.ack.Lock()
 		if a.acked == nil {
 			a.acked = make(chan struct{})
 		}
 		ch := a.acked
 		a.ack.Unlock()
-		if a.attempted.Load() >= gen {
+		if done() {
 			return
 		}
 		select {
@@ -2242,7 +2267,7 @@ func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch u
 	pending := a.receiptLocked(f, now).Generation < needed
 	m.mu.Unlock()
 	if pending {
-		a.waitAttempt(ctx, needed)
+		a.waitAttempt(ctx, f, needed)
 	}
 	now = m.clock.Now()
 	m.mu.Lock()

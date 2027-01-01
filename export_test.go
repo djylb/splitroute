@@ -24,7 +24,7 @@ func ClampTTLForTest(d time.Duration) time.Duration { return clampTTL(d) }
 
 func AcceptTCPForTest(m *Engine, conn net.Conn) dnsx.Handler { return m.acceptTCP(conn) }
 
-func AdvanceForTest(a *Attachment, generation uint64) { a.advance(generation) }
+func AdvanceForTest(a *Attachment, f Family, generation uint64) { a.advance(f, generation) }
 
 func RouteHostsForTest(ctx context.Context, a *Attachment, addresses []netip.Addr, epoch uint64) ([]netip.Addr, uint64) {
 	return a.routeHosts(ctx, addresses, epoch, "", 0, Decision{})
