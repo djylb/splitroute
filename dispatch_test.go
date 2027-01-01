@@ -294,3 +294,36 @@ func checkQueuedForward(t *testing.T, change string) {
 		t.Fatalf("forwarded ports = %v, want %v", ports, want)
 	}
 }
+
+func TestTransportPeerTraffic(t *testing.T) {
+	t.Parallel()
+	for _, pair := range [][2]string{{"192.0.2.1:1234", "203.0.113.9:443"}, {"[2001:db8::1]:1234", "[2001:db8::2]:443"}} {
+		t.Run(pair[1], func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				m, sc := startDispatchEngine(t, splitroute.Settings{Exit: exitPort})
+				src, dst := netip.MustParseAddrPort(pair[0]), netip.MustParseAddrPort(pair[1])
+				if err := m.SetTransportPeers([]netip.AddrPort{dst}); err != nil {
+					t.Fatal(err)
+				}
+				var reply []byte
+				a := attachDispatchPort(t, m, sc, splitroute.Port{Name: exitPort, OnInject: func(b []byte) { reply = b },
+					IsTransport: func(f pkt.Flow) bool { return f.Src == src && f.Dst == dst && f.Proto == pkt.ProtoUDP }})
+				before := a.Plan()
+				for _, packet := range [][]byte{pkt.UDPPacket(netip.AddrPortFrom(src.Addr(), 1235), dst, nil), pkt.UDPPacket(src, netip.AddrPortFrom(dst.Addr(), 80), nil)} {
+					reply = nil
+					if a.Outbound(packet) != splitroute.Drop {
+						t.Fatal("peer traffic escaped")
+					}
+					synctest.Wait()
+					if len(reply) == 0 || a.Plan().Generation != before.Generation {
+						t.Fatal("expected a rejection with unchanged routes")
+					}
+				}
+				if a.Outbound(pkt.UDPPacket(src, dst, nil)) != splitroute.Drop || a.Plan().Active() {
+					t.Fatal("transport reentry did not withdraw routes")
+				}
+			})
+		})
+	}
+}

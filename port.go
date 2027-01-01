@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"github.com/djylb/tunx/pkt"
 )
 
 // Plan describes device routes and DNS servers. Transport peers must be
@@ -161,6 +163,10 @@ type Port struct {
 	// OnInject writes a packet back into the device from an attachment worker.
 	// Calls may overlap. Queued packet rewrites are dropped if the device falls behind.
 	OnInject func([]byte)
+	// IsTransport identifies the port's own outbound sockets by flow. It
+	// must return promptly. Other traffic to a transport peer is rejected.
+	// If nil, any packet to a peer is treated as transport reentry.
+	IsTransport func(pkt.Flow) bool
 	// OnLoop reports route withdrawal from an attachment worker.
 	// It must return promptly and must not wait for the attachment to close.
 	OnLoop func(error)

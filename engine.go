@@ -1288,8 +1288,15 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 		return Drop
 	}
 	if a.isPeerLocked(dst) {
+		epoch := m.epoch
 		m.mu.Unlock()
-		_ = a.ReportLoop()
+		if a.end.IsTransport == nil || a.end.IsTransport(f) {
+			_ = a.ReportLoop()
+		} else if a.injections != nil {
+			if reply := pkt.Reject(b); reply != nil {
+				a.injectPacket(reply, epoch)
+			}
+		}
 		return Drop
 	}
 	if handled, inject := a.outboundTCPLocked(b, f, now); handled {
