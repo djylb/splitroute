@@ -2,7 +2,6 @@ package splitroute_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -20,16 +19,18 @@ import (
 // A device reports one family after the other. The first report must not
 // end the wait of an answer whose route belongs to the other family.
 func TestHostRouteWaitsForItsFamily(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
+		want         netip.Addr
 		name         string
 		typ          dnsx.Type
-		want         netip.Addr
 		first, other splitroute.Family
 	}{
-		{"A", dnsx.TypeA, netip.MustParseAddr("192.0.2.12"), splitroute.IPv6, splitroute.IPv4},
-		{"AAAA", dnsx.TypeAAAA, netip.MustParseAddr("2001:db8:45::1"), splitroute.IPv4, splitroute.IPv6},
+		{netip.MustParseAddr("192.0.2.12"), "A", dnsx.TypeA, splitroute.IPv6, splitroute.IPv4},
+		{netip.MustParseAddr("2001:db8:45::1"), "AAAA", dnsx.TypeAAAA, splitroute.IPv4, splitroute.IPv6},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				matcher := exitMatcher{match: func(splitroute.MatchInput) (splitroute.Decision, bool) {
 					return splitroute.Decision{Action: splitroute.Tunnel, Exit: labPort}, true
@@ -108,20 +109,22 @@ func localAnswer(t *testing.T, replies <-chan []byte) []netip.Addr {
 // The clock of these tests stands still, so an answer never used the time
 // limit of the wait.
 func TestHostRouteOfUnavailableFamily(t *testing.T) {
+	t.Parallel()
 	v4, v6 := netip.MustParseAddr("192.0.2.12"), netip.MustParseAddr("2001:db8:45::1")
 	for _, c := range []struct {
-		name        string
-		typ         dnsx.Type
 		want        netip.Addr
-		live, lost  splitroute.Family
+		name        string
 		unavailable splitroute.RouteReceipt
+		typ         dnsx.Type
+		live, lost  splitroute.Family
 	}{
-		{"AAAA", dnsx.TypeAAAA, v6, splitroute.IPv4, splitroute.IPv6, splitroute.RouteReceipt{}},
-		{"AAAA error", dnsx.TypeAAAA, v6, splitroute.IPv4, splitroute.IPv6, splitroute.RouteReceipt{Err: errors.New("no address")}},
-		{"A", dnsx.TypeA, v4, splitroute.IPv6, splitroute.IPv4, splitroute.RouteReceipt{}},
+		{v6, "AAAA", splitroute.RouteReceipt{}, dnsx.TypeAAAA, splitroute.IPv4, splitroute.IPv6},
+		{v6, "AAAA error", splitroute.RouteReceipt{Err: errReadback}, dnsx.TypeAAAA, splitroute.IPv4, splitroute.IPv6},
+		{v4, "A", splitroute.RouteReceipt{}, dnsx.TypeA, splitroute.IPv6, splitroute.IPv4},
 	} {
 		for _, watched := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/watched=%v", c.name, watched), func(t *testing.T) {
+				t.Parallel()
 				synctest.Test(t, func(t *testing.T) {
 					a, sc, replies := localDNS(t, c.want)
 					report := func() {
@@ -146,6 +149,7 @@ func TestHostRouteOfUnavailableFamily(t *testing.T) {
 }
 
 func TestHostRouteWaitEndsWithItsFamily(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		want := netip.MustParseAddr("2001:db8:45::1")
 		a, _, replies := localDNS(t, want)
