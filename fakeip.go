@@ -18,17 +18,19 @@ const fakeReuse = 10 * FakeTTL
 // fakeEntry is one name ↔ fake address mapping and the exit side's
 // address for it (invalid until resolved).
 type fakeEntry struct {
-	owner     *Attachment
-	binding   <-chan struct{}
-	addr      netip.Addr
-	real      netip.Addr
-	expires   time.Time // the exit side's answer holds until then
-	used      time.Time // last DNS answer or packet
-	elem      *list.Element
-	resolving *fakePending
-	name      string
-	flows     int
-	claimed   bool
+	done          <-chan struct{}
+	answers       map[<-chan struct{}]*lateAnswer
+	owner         *Attachment
+	binding       <-chan struct{}
+	addr          netip.Addr
+	real          netip.Addr
+	expires       time.Time // the exit side's answer holds until then
+	used          time.Time // last DNS answer or packet
+	elem          *list.Element
+	resolving     *fakePending
+	name          string
+	flows         int
+	claimed, late bool
 }
 
 // fakePool hands out the fake addresses of a pool: a name
@@ -212,6 +214,8 @@ func (m *Engine) removeForwardLocked(v *connVal) {
 
 func (e *fakeEntry) authorized() bool {
 	select {
+	case <-e.done:
+		return false
 	case <-e.binding:
 		return false
 	default:

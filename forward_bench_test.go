@@ -75,10 +75,10 @@ func forwardWorker(b *testing.B, engine *splitroute.Engine, sc *lifecycle.Scope,
 	delivered := make(chan struct{}, 1)
 	attachDispatchPort(b, engine, sc, splitroute.Port{
 		Name: name, Claims: splitroute.Claims{Suffix: []string{name}},
-		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 			return []netip.Addr{target.Addr()}, time.Minute, nil
 		},
-		OnForward: func([]byte) { delivered <- struct{}{} },
+		OnForward: func([]byte, any) { delivered <- struct{}{} },
 	})
 	fake := resolveFakeIP(b, ingress, replies, name)
 	src := netip.MustParseAddrPort("10.8.0.2:40000")

@@ -66,7 +66,7 @@ func TestTCPDNSConfiguredEndpoints(t *testing.T) {
 			return dnsx.Reply(x, dnsx.RCodeNXDomain, nil), true
 		},
 	})
-	if got := port.Outbound(tcp(from4, parse("198.18.0.1:53"))); got != splitroute.Pass {
+	if got, _ := port.Outbound(tcp(from4, parse("198.18.0.1:53"))); got != splitroute.Pass {
 		t.Fatalf("unconfigured TCP port verdict = %v", got)
 	}
 	checkTCPRedirect(t, m, port, injected, from4, to4)
@@ -97,7 +97,7 @@ func TestTCPDNSConfiguredEndpoints(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("TCP query did not finish")
 	}
-	if got := port.Outbound(tcpDNSSegment(from6, to6, 0x02)); got != splitroute.Pass {
+	if got, _ := port.Outbound(tcpDNSSegment(from6, to6, 0x02)); got != splitroute.Pass {
 		t.Fatalf("removed TCP endpoint verdict = %v", got)
 	}
 	checkTCPRedirect(t, m, port, injected, from6, next)
@@ -161,7 +161,7 @@ func checkTCPRedirect(t *testing.T, m *splitroute.Engine, port *splitroute.Attac
 		family = splitroute.IPv6
 	}
 	port.Ack(family, splitroute.RouteReceipt{Generation: port.Plan().Generation})
-	if got := port.Outbound(tcpDNSSegment(from, to, 0x02)); got != splitroute.Drop {
+	if got, _ := port.Outbound(tcpDNSSegment(from, to, 0x02)); got != splitroute.Drop {
 		t.Fatal("TCP DNS left interception")
 	}
 	listener := splitroute.TCPListenerForTest(m, family)
@@ -169,7 +169,7 @@ func checkTCPRedirect(t *testing.T, m *splitroute.Engine, port *splitroute.Attac
 	if !ok || f.Flow.Src.Addr() != listener.Addr() || f.Flow.Dst.Addr() != from.Addr() || f.Flow.Dst.Port() != listener.Port() {
 		t.Fatalf("TCP SYN translated to %+v, valid=%v", f, ok)
 	}
-	if got := port.Outbound(tcpDNSSegment(f.Flow.Dst, f.Flow.Src, 0x12)); got != splitroute.Drop {
+	if got, _ := port.Outbound(tcpDNSSegment(f.Flow.Dst, f.Flow.Src, 0x12)); got != splitroute.Drop {
 		t.Fatal("local listener reply left interception")
 	}
 	reversed, ok := pkt.FlowOf(nextTCPInjection(t, injected))

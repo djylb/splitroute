@@ -32,7 +32,7 @@ func TestDetachedDNSCannotInstallMapping(t *testing.T) {
 	injected := make(chan struct{}, 1)
 	a, err := m.Attach(sc, splitroute.Port{
 		Claims: splitroute.Claims{Suffix: []string{"late.example"}},
-		OnResolve: func(ctx context.Context, _ string) ([]netip.Addr, time.Duration, error) {
+		OnResolve: func(ctx context.Context, _ string, _ any) ([]netip.Addr, time.Duration, error) {
 			close(entered)
 			select {
 			case <-ctx.Done():
@@ -91,20 +91,20 @@ func checkInjectedWithdrawal(t *testing.T, m *splitroute.Engine, end *exitEnd, f
 	t.Helper()
 	src := netip.MustParseAddrPort("10.8.0.2:40000")
 	flow := func(port uint16) []byte { return tcp(src, netip.AddrPortFrom(fake, port)) }
-	if end.i.Outbound(flow(443)) != splitroute.Pass || end.i.Outbound(flow(8080)) != splitroute.Drop {
+	if packetVerdict(end.i.Outbound(flow(443))) != splitroute.Pass || packetVerdict(end.i.Outbound(flow(8080))) != splitroute.Drop {
 		t.Fatal("flow was not bound to its requested exit")
 	}
 	old := end.i.Plan().Generation
 	end.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
 	end.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: old})
-	if end.i.Outbound(flow(443)) != splitroute.Drop {
+	if packetVerdict(end.i.Outbound(flow(443))) != splitroute.Drop {
 		t.Fatal("old acknowledgement restored a revoked flow")
 	}
 	if code, _ := askInjectedEnd(t, end, databaseName); code != dnsx.RCodeRefused {
 		t.Fatalf("DNS used a revoked exit: %v", code)
 	}
 	end.verify(true)
-	if mapped, _ := splitroute.FakeMappingForTest(m, databaseName); mapped.IsValid() || end.i.Outbound(flow(443)) != splitroute.Drop {
+	if mapped, _ := splitroute.FakeMappingForTest(m, databaseName); mapped.IsValid() || packetVerdict(end.i.Outbound(flow(443))) != splitroute.Drop {
 		t.Fatal("fresh receipt revived an old mapping")
 	}
 	if code, ips := askInjectedEnd(t, end, databaseName); code != 0 || len(ips) != 1 || ips[0] == fake {
@@ -120,21 +120,21 @@ func checkInjectedReplacement(t *testing.T, first, second *exitEnd, fake netip.A
 	src := netip.MustParseAddrPort("10.8.0.2:40000")
 	dst := netip.AddrPortFrom(fake, 443)
 	first.i.Ack(splitroute.IPv4, splitroute.RouteReceipt{Generation: second.i.Plan().Generation})
-	if first.i.Outbound(tcp(src, dst)) != splitroute.Drop || second.i.Outbound(tcp(src, dst)) != splitroute.Drop {
+	if packetVerdict(first.i.Outbound(tcp(src, dst))) != splitroute.Drop || packetVerdict(second.i.Outbound(tcp(src, dst))) != splitroute.Drop {
 		t.Fatal("same-name replacement inherited an old flow")
 	}
 	second.verify(true)
-	if second.i.Outbound(tcp(src, dst)) != splitroute.Drop {
+	if packetVerdict(second.i.Outbound(tcp(src, dst))) != splitroute.Drop {
 		t.Fatal("new owner inherited a DNS mapping")
 	}
-	if code, ips := askInjectedEnd(t, second, databaseName); code != 0 || len(ips) != 1 || ips[0] == fake || second.i.Outbound(tcp(src, netip.AddrPortFrom(ips[0], 443))) != splitroute.Pass {
+	if code, ips := askInjectedEnd(t, second, databaseName); code != 0 || len(ips) != 1 || ips[0] == fake || packetVerdict(second.i.Outbound(tcp(src, netip.AddrPortFrom(ips[0], 443)))) != splitroute.Pass {
 		t.Fatalf("new owner could not build its own mapping: %v %v", code, ips)
 	}
 }
 
 func askInjectedEnd(t *testing.T, end *exitEnd, name string) (dnsx.RCode, []netip.Addr) {
 	t.Helper()
-	if end.i.Outbound(query(name, dnsx.TypeA)) != splitroute.Drop {
+	if packetVerdict(end.i.Outbound(query(name, dnsx.TypeA))) != splitroute.Drop {
 		t.Fatal("DNS query escaped")
 	}
 	_, _, payload, ok := pkt.UDPPayload(end.next(t))
@@ -170,7 +170,7 @@ func TestInjectedMatcherReloadDuringFlow(t *testing.T) {
 	dst := netip.AddrPortFrom(ips[0], 443)
 	b := tcp(netip.MustParseAddrPort("10.8.0.2:40000"), dst)
 	verdict := make(chan splitroute.Verdict, 1)
-	go func() { verdict <- h.a.Outbound(b) }()
+	go func() { verdict <- packetVerdict(h.a.Outbound(b)) }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -204,7 +204,7 @@ func TestInjectedMatcherReloadDuringFlow(t *testing.T) {
 
 func checkDetachDuringResolution(ctx context.Context, t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, entered <-chan struct{}, complete chan<- struct{}, injected <-chan struct{}) {
 	t.Helper()
-	if a.Outbound(query("late.example", dnsx.TypeA)) != splitroute.Drop {
+	if packetVerdict(a.Outbound(query("late.example", dnsx.TypeA))) != splitroute.Drop {
 		t.Fatal("query escaped")
 	}
 	select {
@@ -260,7 +260,7 @@ func TestTransportReentryWithdrawsPlan(t *testing.T) {
 func checkTransportLoop(ctx context.Context, t *testing.T, m *splitroute.Engine, a *splitroute.Attachment, peer netip.AddrPort, got <-chan error) {
 	t.Helper()
 	b := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.2:5000"), peer, nil)
-	if a.Outbound(b) != splitroute.Drop || a.Plan().Active() {
+	if packetVerdict(a.Outbound(b)) != splitroute.Drop || a.Plan().Active() {
 		t.Fatal("transport packet escaped")
 	}
 	if err := a.ReportLoop(); !errors.Is(err, splitroute.ErrLoop) {
@@ -308,7 +308,7 @@ func checkBlockedInjection(ctx context.Context, t *testing.T, sc *lifecycle.Scop
 	t.Helper()
 	out := make(chan splitroute.Verdict, 1)
 	if err := sc.Go("test.outbound", func(context.Context) error {
-		out <- a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44")))
+		out <- packetVerdict(a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44"))))
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -328,7 +328,7 @@ func checkBlockedInjection(ctx context.Context, t *testing.T, sc *lifecycle.Scop
 	}
 	// Receipt publication can make progress during injected device I/O.
 	a.Ack(splitroute.IPv6, splitroute.RouteReceipt{Generation: a.Plan().Generation})
-	if a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44"))) != splitroute.Pass {
+	if packetVerdict(a.Outbound(tcp6(addr("fd00::2"), addr("2001:db8::44")))) != splitroute.Pass {
 		t.Fatal("fresh receipt was not observed")
 	}
 }

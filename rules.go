@@ -43,6 +43,9 @@ func (a Action) String() string {
 // use the mapped destination IP. Routed real DNS addresses carry any
 // unambiguous DNS name associated with the route.
 type MatchInput struct {
+	// Ingress is the receiving port for outbound packets. A matcher can
+	// return a per-port classifier as Target for a stateful caller.
+	Ingress  string
 	IP       netip.Addr
 	Domain   string
 	Port     uint16
@@ -59,9 +62,19 @@ type MatchInput struct {
 // device resolver and retains capture for a subsequent packet decision.
 // Exit can also bind a Deferred decision. Deferred packets are dropped.
 type Decision struct {
-	Exit     string
-	Action   Action
-	Deferred bool
+	// Target is an optional immutable reference for the packet sender.
+	// It is opaque to the engine. Outbound and OnForward preserve it across
+	// address translation. Use a pointer for allocation-free forwarding.
+	Target any
+	// Done closes when this target authorization ends. A distinct channel
+	// identifies each authorization, including a reissued one.
+	Done <-chan struct{}
+	Exit string
+	// ResolveOnPacket defers a protected lookup until transport attributes
+	// select a target. It requires fake addressing and OnForward.
+	ResolveOnPacket bool
+	Action          Action
+	Deferred        bool
 }
 
 func (d Decision) denied() bool {

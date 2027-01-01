@@ -49,7 +49,9 @@ func upstream(q []byte, records ...dnsx.Record) []byte {
 
 // answering is an exchange that always finds these records.
 func answering(records ...dnsx.Record) splitroute.ExchangeFunc {
-	return func(_ context.Context, q []byte) ([]byte, error) { return upstream(q, slices.Clone(records)...), nil }
+	return func(_ context.Context, q []byte, _ any) ([]byte, error) {
+		return upstream(q, slices.Clone(records)...), nil
+	}
 }
 
 // exchangeBed asks one port, the exit unless policy says otherwise.
@@ -66,13 +68,13 @@ func newExchangeBed(t *testing.T, policy splitroute.Settings, claims splitroute.
 	b := &exchangeBed{out: make(chan []byte, 4), clock: timeshim.NewFake(time.Unix(1000, 0))}
 	engine, sc := startEngine(t, splitroute.Config{Clock: b.clock, Policy: policy, OnGuard: new(fakeGuard).callback()})
 	port := splitroute.Port{Name: exitPort, Claims: claims, OnInject: func(p []byte) { b.out <- p },
-		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 			return []netip.Addr{addr("203.0.113.7")}, time.Minute, nil
 		}}
 	if exchange != nil {
-		port.OnExchange = func(ctx context.Context, q []byte) ([]byte, error) {
+		port.OnExchange = func(ctx context.Context, q []byte, target any) ([]byte, error) {
 			b.asked++
-			return exchange(ctx, q)
+			return exchange(ctx, q, target)
 		}
 	}
 	b.port = attachDispatchPort(t, engine, sc, port)
@@ -81,7 +83,7 @@ func newExchangeBed(t *testing.T, policy splitroute.Settings, claims splitroute.
 
 func (b *exchangeBed) ask(t *testing.T, name string, typ dnsx.Type) []byte {
 	t.Helper()
-	if b.port.Outbound(query(name, typ)) != splitroute.Drop {
+	if packetVerdict(b.port.Outbound(query(name, typ))) != splitroute.Drop {
 		t.Fatal("DNS query escaped")
 	}
 	synctest.Wait()
@@ -112,8 +114,8 @@ func TestExchange(t *testing.T) {
 	exit := splitroute.Settings{Exit: exitPort}
 	mail := answering(dnsx.Record{Type: typeMX, Data: []byte(mailServer)})
 	changed := func(change func([]byte)) splitroute.ExchangeFunc {
-		return func(ctx context.Context, q []byte) ([]byte, error) {
-			b, err := mail(ctx, q)
+		return func(ctx context.Context, q []byte, target any) ([]byte, error) {
+			b, err := mail(ctx, q, target)
 			change(b)
 			return b, err
 		}
@@ -137,13 +139,13 @@ func TestExchange(t *testing.T) {
 		{name: "claimed with fake addresses", policy: splitroute.Settings{DNS: splitroute.DNSFakeIP}, claims: splitroute.Claims{Suffix: []string{corpSuffix}},
 			exchange: mail, typ: typeMX, answers: 1, asked: 1},
 		{name: "no answer", policy: exit, typ: typeMX, code: dnsx.RCodeServFail, asked: 1,
-			exchange: func(context.Context, []byte) ([]byte, error) { return nil, errUnreachable }},
+			exchange: func(context.Context, []byte, any) ([]byte, error) { return nil, errUnreachable }},
 		{name: "out of time", policy: exit, typ: typeMX, code: dnsx.RCodeServFail, asked: 1,
-			exchange: func(ctx context.Context, _ []byte) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() }, late: true},
+			exchange: func(ctx context.Context, _ []byte, _ any) ([]byte, error) { <-ctx.Done(); return nil, ctx.Err() }, late: true},
 		{name: "refused", policy: exit, typ: typeMX, code: dnsx.RCodeRefused, asked: 1,
-			exchange: func(context.Context, []byte) ([]byte, error) { return nil, splitroute.ErrRefused }},
+			exchange: func(context.Context, []byte, any) ([]byte, error) { return nil, splitroute.ErrRefused }},
 		{name: "no such name", policy: exit, typ: typeMX, code: dnsx.RCodeNXDomain, asked: 1,
-			exchange: func(_ context.Context, q []byte) ([]byte, error) {
+			exchange: func(_ context.Context, q []byte, _ any) ([]byte, error) {
 				x, _, _ := dnsx.ParseQuery(q)
 				return dnsx.Reply(x, dnsx.RCodeNXDomain, nil), nil
 			}},
@@ -223,7 +225,7 @@ func TestExchangeNeedsRoute(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				var b *exchangeBed
-				b = newExchangeBed(t, splitroute.Settings{Exit: exitPort}, splitroute.Claims{}, func(_ context.Context, q []byte) ([]byte, error) {
+				b = newExchangeBed(t, splitroute.Settings{Exit: exitPort}, splitroute.Claims{}, func(_ context.Context, q []byte, _ any) ([]byte, error) {
 					if c.go4 {
 						b.port.Ack(splitroute.IPv4, splitroute.RouteReceipt{})
 					}
@@ -272,7 +274,7 @@ func TestExchangeOwnerWithdrawal(t *testing.T) {
 		ingress := attachDispatchPort(t, engine, sc, splitroute.Port{Name: exitPort, OnInject: func([]byte) {}})
 		var lookup <-chan struct{}
 		owner := attachDispatchPort(t, engine, sc, splitroute.Port{Name: firstPort, Claims: splitroute.Claims{Suffix: []string{corpSuffix}},
-			OnExchange: func(ctx context.Context, _ []byte) ([]byte, error) {
+			OnExchange: func(ctx context.Context, _ []byte, _ any) ([]byte, error) {
 				lookup = ctx.Done()
 				<-ctx.Done()
 				return nil, ctx.Err()

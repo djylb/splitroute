@@ -86,7 +86,8 @@ type Config struct {
 	Policy          Settings
 	// MaxInflight limits concurrent DNS queries. Zero selects 256.
 	MaxInflight int
-	// MaxHostRoutes limits real-mode host routes. Zero selects 65536.
+	// MaxHostRoutes limits real-mode name/address associations across all
+	// addresses. Zero selects 65536. Direct answers need no route.
 	MaxHostRoutes int
 }
 
@@ -128,7 +129,8 @@ type Engine struct {
 	pool            *fakePool                // fake-ip; nil otherwise
 	hosts           map[netip.Addr]hostRoute // real-mode host routes
 	conns           map[connKey]*connVal     // fake-ip: flows to translated addresses
-	forward         map[connKey]*connVal     // original flow → its pinned translation
+	fragments       map[fragmentID]fragmentRef
+	forward         map[connKey]*connVal // original flow → its pinned translation
 	gBackoff        *backoff.Backoff
 	gRetry          *timeshim.ChanTimer
 	gLogged         string // the guard failure last logged; a repeat is not
@@ -142,8 +144,10 @@ type Engine struct {
 	order           map[string]int
 	base            Plan
 	tcp             tcpState
+	fragmentSerial  uint64
 	epoch           uint64
 	maxHosts        int
+	hostCount       int
 	gen             uint64 // plan generation
 	cursorMu        sync.Mutex
 	mu              sync.Mutex
@@ -155,8 +159,9 @@ type Engine struct {
 	closed          bool
 	// started: Start ran and the claim is held; host effects (the guard,
 	// routing through the attached devices) exist only from then.
-	started bool
-	gBlock  bool // the open guard has the kill switch
+	started     bool
+	hostLimited bool
+	gBlock      bool // the open guard has the kill switch
 }
 
 type connKey struct {
@@ -195,7 +200,7 @@ func (a *Attachment) validForward(packet fakePacket, now time.Time) bool {
 	if a.fwdState.Load() == s {
 		// forwardFake checked the route and maps under m.mu. Cancellation,
 		// loop detection, revocation and time can change independently.
-		return a.active() && v.entry.authorized() && (s.validUntil.IsZero() || now.Before(s.validUntil)) && v.ingress.active()
+		return a.active() && v.live() && v.entry.authorized() && (s.validUntil.IsZero() || now.Before(s.validUntil)) && v.ingress.active()
 	}
 	// Another flow may have changed, or a new receipt may still cover us.
 	m := a.m
@@ -211,13 +216,16 @@ func (a *Attachment) forwardLoop(ctx context.Context) error {
 			return nil
 		case packet := <-a.forwarding:
 			if a.validForward(packet, a.m.clock.Now()) {
-				a.end.OnForward(packet.data)
+				a.end.OnForward(packet.data, packet.flow.target)
 			}
 		}
 	}
 }
 
 type connVal struct {
+	target       any
+	done         <-chan struct{}
+	lifetime     FlowLifetime
 	used         time.Time
 	ingress      *Attachment
 	entry        *fakeEntry
@@ -225,11 +233,12 @@ type connVal struct {
 }
 
 type hostRoute struct {
-	until      time.Time
-	owner      *Attachment
-	name       string
-	generation uint64
-	floor      uint64 // base route generation in which the DNS association was made
+	names             *hostNames
+	owner             *Attachment
+	directUntil       time.Time // direct answer sharing a full protected address
+	until             time.Time
+	epoch, generation uint64
+	floor             uint64 // base route generation in which the DNS association was made
 }
 
 type policyMatch struct {
@@ -625,17 +634,30 @@ func (m *Engine) applyLocked(s Settings, rules policyMatch, skipped map[string]b
 	if m.closed {
 		return ErrClosed
 	}
+	retainHosts := s.DNS == DNSReal && m.set.DNS == DNSReal && (s.Matcher == nil) == (m.set.Matcher == nil) && s.Exit == m.set.Exit
+	preserve := pool != nil && m.pool == pool && s.Matcher != nil && m.set.Matcher != nil
 	m.pool = pool
 	s.Include, s.Exclude, s.Rules = slices.Clone(s.Include), slices.Clone(s.Exclude), slices.Clone(s.Rules)
 	s.DNSListen = cloneDNSEndpoints(s.DNSListen)
 	m.set, m.rules = s, rules
-	m.invalidateLocked()
+	switch {
+	case retainHosts:
+		m.advanceEpochLocked()
+	case preserve:
+		m.advanceEpochLocked()
+		clear(m.hosts)
+		m.hostCount = 0
+		m.invalidateFakeLocked(true)
+	default:
+		m.invalidateLocked()
+	}
 	m.reselectLocked()
 	return nil
 }
 
 func (m *Engine) advanceEpochLocked() {
 	m.epoch++
+	m.hostLimited = false
 	for _, a := range m.ends {
 		a.fwdState.Store(nil)
 	}
@@ -644,15 +666,21 @@ func (m *Engine) advanceEpochLocked() {
 func (m *Engine) invalidateLocked() {
 	m.advanceEpochLocked()
 	m.hosts = make(map[netip.Addr]hostRoute)
-	m.invalidateFakeLocked()
+	m.hostCount = 0
+	m.invalidateFakeLocked(false)
 }
 
-func (m *Engine) invalidateFakeLocked() {
+func (m *Engine) invalidateFakeLocked(preserve bool) {
 	if m.conns == nil {
 		m.conns = make(map[connKey]*connVal)
 		m.forward = make(map[connKey]*connVal)
 	}
-	clear(m.forward)
+	if preserve {
+		maps.DeleteFunc(m.forward, func(_ connKey, v *connVal) bool { return v.lifetime.done.Load() == nil || !v.live() })
+	} else {
+		clear(m.forward)
+	}
+	clear(m.fragments)
 	if m.pool != nil {
 		for _, e := range m.pool.byName {
 			m.pool.retire(e)
@@ -1024,7 +1052,11 @@ func (a *Attachment) unregister() {
 	if a.attached {
 		a.attached = false
 		m.revokeFakeLocked(a)
-		maps.DeleteFunc(m.hosts, func(_ netip.Addr, r hostRoute) bool { return r.owner == a })
+		for ip, r := range m.hosts {
+			if r.owner == a {
+				m.deleteHostLocked(ip)
+			}
+		}
 		m.ends = slices.DeleteFunc(m.ends, func(x *Attachment) bool { return x == a })
 		m.reselectLocked()
 	}
@@ -1256,9 +1288,11 @@ func (a *Attachment) injectPacket(b []byte, epoch uint64) {
 // Outbound captures DNS, drops rejected packets and translates fake
 // addresses. Pass permits the caller to send the packet on this port.
 // A packet redirected to another port is consumed and sent by OnForward.
-func (a *Attachment) Outbound(b []byte) Verdict {
+// The second result is the matcher's Target. The caller must honor
+// it on Pass. Redirected packets carry it to OnForward instead.
+func (a *Attachment) Outbound(b []byte) (Verdict, any) {
 	if !a.m.hook.Load() && !a.looped.Load() {
-		return Pass
+		return Pass, nil
 	}
 	f, ok := pkt.FlowOf(b)
 	if !ok {
@@ -1267,25 +1301,25 @@ func (a *Attachment) Outbound(b []byte) Verdict {
 			fake := a.m.pool != nil && a.m.pool.pool.Contains(h.Dst)
 			a.m.mu.Unlock()
 			if fake {
-				return Drop
+				return Drop, nil
 			}
 		}
-		return Pass
+		return Pass, nil
 	}
 	return a.outboundFlow(b, f)
 }
 
-func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
+func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) (Verdict, any) {
 	m, dst := a.m, f.Dst.Addr()
 	now := m.clock.Now()
 	m.mu.Lock()
 	if a.looped.Load() {
 		m.mu.Unlock()
-		return Drop
+		return Drop, nil
 	}
 	if !a.liveLocked() {
 		m.mu.Unlock()
-		return Drop
+		return Drop, nil
 	}
 	if a.isPeerLocked(dst) {
 		epoch := m.epoch
@@ -1297,7 +1331,7 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 				a.injectPacket(reply, epoch)
 			}
 		}
-		return Drop
+		return Drop, nil
 	}
 	if handled, inject := a.outboundTCPLocked(b, f, now); handled {
 		epoch := m.epoch
@@ -1305,19 +1339,19 @@ func (a *Attachment) outboundFlow(b []byte, f pkt.Flow) Verdict {
 		if inject && a.injections != nil {
 			a.injectPacket(slices.Clone(b), epoch)
 		}
-		return Drop
+		return Drop, nil
 	}
 	return a.outboundExitLocked(b, f, now)
 }
 
 // outboundExitLocked releases the engine lock before returning.
-func (a *Attachment) outboundExitLocked(b []byte, f pkt.Flow, now time.Time) Verdict {
+func (a *Attachment) outboundExitLocked(b []byte, f pkt.Flow, now time.Time) (Verdict, any) {
 	m := a.m
 	if f.Proto == pkt.ProtoUDP && a.capturesDNSLocked(f.Dst) {
 		epoch := m.epoch
 		m.mu.Unlock()
 		a.answerAsync(b, epoch)
-		return Drop
+		return Drop, nil
 	}
 	if a == m.exitLocked() && (m.pool == nil || !m.pool.pool.Contains(f.Dst.Addr())) {
 		// Exit policy blocks unverified families.
@@ -1325,7 +1359,7 @@ func (a *Attachment) outboundExitLocked(b []byte, f pkt.Flow, now time.Time) Ver
 			epoch := m.epoch
 			m.mu.Unlock()
 			a.injectUnreachable(b, epoch)
-			return Drop
+			return Drop, nil
 		}
 	}
 	return a.outboundPolicyLocked(b, f, now)
@@ -1354,98 +1388,158 @@ func (a *Attachment) injectUnreachable(b []byte, epoch uint64) {
 }
 
 // outboundPolicyLocked releases the engine lock before returning.
-func (a *Attachment) outboundPolicyLocked(b []byte, f pkt.Flow, now time.Time) Verdict {
+func (a *Attachment) outboundPolicyLocked(b []byte, f pkt.Flow, now time.Time) (Verdict, any) {
 	m, dst := a.m, f.Dst.Addr()
 	if m.set.DNS != DNSOff && len(m.set.DNSListen) == 0 && dst == m.set.DNSAddr() {
 		m.mu.Unlock()
-		return Drop
+		return Drop, nil
 	}
-	in := MatchInput{IP: dst, Port: f.Dst.Port(), Protocol: f.Proto}
+	in := MatchInput{Ingress: a.end.Name, IP: dst, Port: f.Dst.Port(), Protocol: f.Proto}
 	external, epoch, matcher := m.set.Matcher != nil, m.epoch, m.rules.matcher
 	fam := family(dst.Is6())
 	owner := a
 	var entry *fakeEntry
 	var pinned *connVal
 	var host hostRoute
-	original := connKey{proto: f.Proto, local: f.Src, remote: f.Dst}
+	var association hostName
+	var transport Decision
+	var original connKey
+	var inherited Decision
+	var tail bool
+	var serial uint64
 	if m.pool != nil && m.pool.pool.Contains(dst) {
+		var ok bool
+		original, inherited, serial, tail, ok = a.originalLocked(b, f, now)
 		entry = m.pool.byAddr[dst]
-		if entry == nil || entry.owner == nil || !entry.authorized() || !entry.real.IsValid() || !entry.owner.routedLocked(IPv4, now) {
+		pinned = m.forward[original]
+		if !ok || entry == nil || entry.owner == nil || !entry.authorized() || pinned == nil && (m.pool.byName[entry.name] != entry || !entry.late && !entry.real.IsValid()) || !entry.owner.routedLocked(IPv4, now) {
 			m.mu.Unlock()
-			return Drop
+			return Drop, nil
 		}
 		owner = entry.owner
 		in.Domain, in.IP = entry.name, entry.real
-		pinned = m.forward[original]
-		if pinned != nil {
-			in.IP = pinned.reverse.remote.Addr()
+		if pinned != nil && (!pinned.live() || pinned.entry != entry) {
+			m.mu.Unlock()
+			return Drop, nil
 		}
-	} else if r := m.hosts[dst]; r.owner == a {
+	} else if r := m.realHostLocked(dst, now); r.owner == a {
 		host = r
-		in.Domain = host.name
+		association = r.names.first()
+		if r.conflicts(now) || external && (association.name == "" || closed(association.decision.Done)) {
+			m.mu.Unlock()
+			return Drop, nil
+		}
+		in.Domain = association.name
+	}
+	if host.names != nil && host.names.transport != nil {
+		transport = m.transportLocked(host, in, matcher)
 	}
 	floor := owner.routeFloor[familyIndex(fam)]
 	m.mu.Unlock()
 
 	decision := Decision{Action: Tunnel}
-	if entry == nil || !entry.claimed {
+	switch {
+	case pinned != nil:
+		decision.Target, decision.Done = pinned.target, pinned.done
+	case tail:
+		decision = inherited
+	case host.names != nil && host.names.transport != nil:
+		decision = transport
+	case entry == nil || !entry.claimed:
 		decision, _ = matcher.Match(in)
 	}
-	if decision.denied() || decision.Deferred || decision.Exit != "" && decision.Exit != owner.end.Name ||
+
+	if closed(decision.Done) || decision.denied() || decision.Deferred || decision.Exit != "" && decision.Exit != owner.end.Name ||
 		external && decision.Action == Direct {
-		return Drop
+		return Drop, nil
 	}
 	if entry != nil {
 		local := f.Src.Addr()
 		if pinned != nil {
 			local = pinned.reverse.local.Addr()
+			in.IP = pinned.reverse.remote.Addr()
 		} else if owner != a && owner.end.OnSource != nil {
 			local = owner.end.OnSource(local)
 		}
-		return a.forwardFake(b, original, in.IP, local, entry, pinned, epoch, floor)
+		if entry.late && pinned == nil {
+			return a.latePacket(b, original, local, entry, epoch, floor, serial, decision)
+		}
+		if !entry.late && entry.done != decision.Done {
+			return Drop, nil
+		}
+		return a.forwardFake(b, original, in.IP, local, entry, pinned, epoch, floor, serial, decision)
 	}
 
 	now = m.clock.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !a.currentLocked(epoch) || a.isPeerLocked(dst) || (host.owner == a || m.hosts[dst].owner == a) && m.hosts[dst] != host {
-		return Drop
+		return Drop, nil
 	}
-	if external && host.generation != 0 && (host.name == "" || host.floor != floor || !now.Before(host.until) ||
+	if external && host.generation != 0 && (closed(association.decision.Done) || (!association.decision.Deferred || association.decision.Done != nil) && association.decision.Done != decision.Done || host.floor != floor || !now.Before(host.until) ||
 		host.generation > a.receiptLocked(fam, now).Generation) {
-		return Drop
+		return Drop, nil
 	}
 	if (decision.Exit != "" || a == m.exitLocked() || external && decision.Action == Tunnel) &&
 		(floor != a.routeFloor[familyIndex(fam)] || !a.routedLocked(fam, now)) {
-		return Drop
+		return Drop, nil
 	}
-	return Pass
+	return Pass, decision.Target
 }
 
-func (a *Attachment) forwardFake(b []byte, key connKey, realIP, local netip.Addr, e *fakeEntry, pinned *connVal, epoch, floor uint64) Verdict {
+func (a *Attachment) forwardFake(b []byte, key connKey, realIP, local netip.Addr, e *fakeEntry, pinned *connVal, epoch, floor, serial uint64, d Decision) (Verdict, any) {
 	owner := e.owner // Assigned on allocation and immutable.
 	if !local.Is4() || owner != a && owner.end.OnForward == nil {
-		return Drop
+		return Drop, nil
+	}
+	var fresh *connVal
+	if pinned == nil {
+		fresh = &connVal{ingress: a, entry: e, key: key, target: d.Target, done: d.Done}
+		if binder, ok := d.Target.(FlowTarget); ok {
+			fresh.lifetime.domain = e.name
+			fresh.target = binder.BindFlow(&fresh.lifetime)
+		}
 	}
 	m := a.m
 	now := m.clock.Now()
 	m.mu.Lock()
-	if !a.currentLocked(epoch) || m.pool == nil || m.pool.byName[e.name] != e || !e.authorized() ||
+	if !a.currentLocked(epoch) || m.pool == nil || pinned == nil && m.pool.byName[e.name] != e || !e.authorized() ||
 		!owner.routedLocked(IPv4, now) || owner.routeFloor[0] != floor || a.isPeerLocked(realIP) ||
-		m.forward[key] != pinned || pinned == nil && e.real != realIP {
+		closed(d.Done) || m.forward[key] != pinned || pinned == nil && !e.late && e.real != realIP {
 		m.mu.Unlock()
-		return Drop
+		return Drop, nil
+	}
+	id, fragmented, tail := fragment(b, a, key.local.Addr(), key.remote.Addr())
+	if !m.bindFragment(b, a, key, serial, d, now) {
+		m.mu.Unlock()
+		return Drop, nil
 	}
 	v := pinned
+	if v != nil && (v.done != d.Done || !v.live() || v.entry != e || v.reverse.remote.Addr() != realIP) {
+		m.mu.Unlock()
+		return Drop, nil
+	}
 	if v == nil {
 		reverse := connKey{owner: owner, proto: key.proto, local: netip.AddrPortFrom(local, key.local.Port()), remote: netip.AddrPortFrom(realIP, key.remote.Port())}
-		if m.conns[reverse] != nil {
+		// A withdrawn mapping of the same name is still reserved for
+		// late returns. A distinct live mapping can use another port.
+		old := m.conns[reverse]
+		withdrawn := old != nil && old.entry.name == e.name && m.forward[old.key] != old && old.key.local == key.local
+		if withdrawn || !m.availablePort(&reverse) {
 			m.mu.Unlock()
-			return Drop
+			return Drop, nil
 		}
-		v = &connVal{ingress: a, entry: e, key: key, reverse: reverse}
+		v = fresh
+		v.reverse = reverse
 		m.conns[reverse], m.forward[key] = v, v
 		e.flows++
+	}
+	if fragmented && !tail {
+		sent, _, _ := fragment(b, owner, local, realIP)
+		if !m.sentFragment(id, sent, v.reverse) {
+			m.mu.Unlock()
+			return Drop, nil
+		}
 	}
 	m.pool.touch(e, now)
 	v.used = now
@@ -1454,17 +1548,17 @@ func (a *Attachment) forwardFake(b []byte, key connKey, realIP, local netip.Addr
 		state = owner.forwardStateLocked()
 	}
 	m.mu.Unlock()
-	if !pkt.RewriteAddr(b, true, realIP) || local != key.local.Addr() && !pkt.RewriteAddr(b, false, local) {
-		return Drop
+	if !tail && !rewritePort(b, key.proto, false, key.local.Port(), v.reverse.local.Port()) || !pkt.RewriteAddr(b, true, realIP) || local != key.local.Addr() && !pkt.RewriteAddr(b, false, local) {
+		return Drop, nil
 	}
 	if owner == a {
-		return Pass
+		return Pass, v.target
 	}
 	select {
 	case owner.forwarding <- fakePacket{data: slices.Clone(b), flow: v, state: state}:
 	default:
 	}
-	return Drop
+	return Drop, nil
 }
 
 // Inbound translates replies on the attachment to which a fake flow was
@@ -1478,23 +1572,39 @@ func (a *Attachment) Inbound(b []byte) Verdict {
 	if !ok {
 		return Pass
 	}
+	key, quote, ok := replyKey(a, b, f)
+	if !ok {
+		return Pass
+	}
 	now := m.clock.Now()
 	m.mu.Lock()
-	v := m.conns[connKey{owner: a, proto: f.Proto, local: f.Dst, remote: f.Src}]
+	id, fragmented, tail := fragment(b, a, f.Src.Addr(), f.Dst.Addr())
+	if tail {
+		if _, exists := m.fragments[id]; !exists {
+			m.mu.Unlock()
+			return Pass
+		}
+		ref, valid := m.fragmentKey(id, b, now, false)
+		key, ok = ref.key, valid
+		if !ok {
+			m.mu.Unlock()
+			return Drop
+		}
+	}
+	v := m.conns[key]
 	if v == nil {
 		m.mu.Unlock()
 		return Pass
 	}
 	ingress := v.ingress
-	if !m.validFakeFlowLocked(v, now) || a.isPeerLocked(f.Src.Addr()) {
+	if !m.validFakeFlowLocked(v, now) || a.isPeerLocked(f.Src.Addr()) || fragmented && !tail && !m.remember(id, b, key, Decision{Done: v.done}, now) {
 		m.mu.Unlock()
 		return Drop
 	}
 	v.used = now
 	epoch := m.epoch
 	m.mu.Unlock()
-	if !pkt.RewriteAddr(b, false, v.entry.addr) ||
-		v.key.local.Addr() != f.Dst.Addr() && !pkt.RewriteAddr(b, true, v.key.local.Addr()) {
+	if !v.restore(b, quote, f, tail) {
 		return Drop
 	}
 	if ingress == a {
@@ -1515,17 +1625,28 @@ func (a *Attachment) CanForward(b []byte) bool {
 	if !ok {
 		return false
 	}
+	key, ok := outboundKey(a, b, f)
+	if !ok {
+		return false
+	}
 	m := a.m
 	now := m.clock.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v := m.conns[connKey{owner: a, proto: f.Proto, local: f.Src, remote: f.Dst}]
+	if id, _, tail := fragment(b, a, f.Src.Addr(), f.Dst.Addr()); tail {
+		ref, valid := m.fragmentKey(id, b, now, false)
+		key, ok = ref.key, valid
+		if !ok {
+			return false
+		}
+	}
+	v := m.conns[key]
 	return v != nil && m.validFakeFlowLocked(v, now) && !a.isPeerLocked(f.Dst.Addr())
 }
 
 func (m *Engine) validFakeFlowLocked(v *connVal, now time.Time) bool {
 	e := v.entry
-	return m.pool != nil && m.pool.byName[e.name] == e && e.authorized() && m.forward[v.key] == v &&
+	return v.live() && m.pool != nil && m.pool.byAddr[e.addr] == e && (m.pool.byName[e.name] == e || v.lifetime.done.Load() != nil) && e.authorized() && m.forward[v.key] == v &&
 		e.owner.routedLocked(IPv4, now) && v.ingress.liveLocked() && !e.owner.isPeerLocked(v.reverse.remote.Addr())
 }
 
@@ -1539,13 +1660,12 @@ func (a *Attachment) sweep(ctx context.Context) {
 		now := m.clock.Now()
 		m.mu.Lock()
 		m.tcp.expire(now)
-		n := len(m.hosts)
-		maps.DeleteFunc(m.hosts, func(_ netip.Addr, route hostRoute) bool { return !now.Before(route.until) })
-		if len(m.hosts) != n {
-			m.changedLocked()
+		maps.DeleteFunc(m.fragments, func(_ fragmentID, r fragmentRef) bool { return !now.Before(r.until) })
+		for ip, r := range m.hosts {
+			m.expireHostLocked(ip, r, now)
 		}
 		for k, v := range m.conns {
-			if now.Sub(v.used) >= connIdle {
+			if !v.live() || !v.entry.authorized() || v.lifetime.done.Load() == nil && now.Sub(v.used) >= connIdle {
 				delete(m.conns, k)
 				if m.forward[v.key] == v {
 					m.removeForwardLocked(v)
@@ -1601,11 +1721,13 @@ func (a *Attachment) saveFakeAsync(p *fakePool, want netip.Addr) {
 }
 
 type dnsResponse struct {
+	decision   Decision
 	owner      *Attachment
 	fake       *fakeEntry
 	name       string
 	data       []byte
 	hosts      []netip.Addr
+	direct     []netip.Addr
 	generation uint64
 	family     Family
 }
@@ -1762,9 +1884,12 @@ func (a *Attachment) answerQuery(ctx context.Context, q []byte, x dnsx.Query, p 
 		}
 		defer remove()
 	}
+	if d.ResolveOnPacket && (p.mode != DNSFakeIP || owner.end.OnForward == nil || x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA) {
+		return reply(x, dnsx.RCodeRefused, nil)
+	}
 	if x.Type != dnsx.TypeA && x.Type != dnsx.TypeAAAA {
 		if exchanged && (p.exit || protected && (p.external || p.mode == DNSFakeIP)) {
-			return owner.answerExchanged(ctx, q, x, p, f, version)
+			return owner.answerExchanged(ctx, q, x, p, f, version, d)
 		}
 		return reply(x, dnsx.RCodeOK, nil)
 	}
@@ -1875,7 +2000,7 @@ func (a *Attachment) answerResolved(ctx context.Context, x dnsx.Query, p dnsPoli
 		if version == 0 {
 			return reply(x, dnsx.RCodeOK, nil)
 		}
-		addrs, ttl, code = a.resolveExit(ctx, x.Name)
+		addrs, ttl, code = a.resolveExit(ctx, x.Name, first)
 	} else {
 		addrs, code = a.local(ctx, x.Name)
 	}
@@ -1897,10 +2022,16 @@ func (a *Attachment) answerResolved(ctx context.Context, x dnsx.Query, p dnsPoli
 	if !remote {
 		version = 0
 	}
-	hosts, gen := a.routeHosts(ctx, matches.routed, p.epoch, x.Name, version)
+	if p.mode == DNSReal && len(matches.direct) > 0 {
+		matches.direct = a.m.directHosts(matches.direct, p.epoch, x.Name)
+	}
+	hosts, gen := a.routeHosts(ctx, matches.routed, p.epoch, x.Name, version, first)
 	records := addressRecords(x, append(matches.direct, hosts...), ttl)
 	r := routeReply(x, records, max(gen, version))
-	r.hosts, r.name, r.owner = hosts, x.Name, a
+	r.hosts, r.name, r.owner, r.decision = hosts, x.Name, a, first
+	if p.mode == DNSReal {
+		r.direct = matches.direct
+	}
 	return r
 }
 
@@ -1917,7 +2048,7 @@ func (a *Attachment) answerFake(ctx context.Context, x dnsx.Query, policy dnsPol
 		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	p := m.pool
-	if old := p.byName[x.Name]; old != nil && (old.owner != a || old.binding != policy.binding.done || old.claimed != policy.claimed || !old.authorized()) {
+	if old := p.byName[x.Name]; old != nil && (old.owner != a || old.binding != policy.binding.done || old.claimed != policy.claimed || old.done != first.Done || old.late != first.ResolveOnPacket || !old.authorized()) {
 		m.pool.retire(old)
 	}
 	e := p.lookup(x.Name, now)
@@ -1930,8 +2061,17 @@ func (a *Attachment) answerFake(ctx context.Context, x dnsx.Query, policy dnsPol
 	}
 	if e.owner == nil {
 		e.owner, e.binding, e.claimed = a, policy.binding.done, policy.claimed
+		e.done, e.late = first.Done, first.ResolveOnPacket
 	}
 	fake := e.addr
+	if e.late {
+		want := p.want
+		m.mu.Unlock()
+		a.saveFakeAsync(p, want)
+		r := routeReply(x, addressRecords(x, []netip.Addr{fake}, FakeTTL), version)
+		r.fake, r.owner = e, a
+		return r
+	}
 	result := a.resolveFakeLocked(ctx, p, e, x, policy, first, version, now)
 	if result.canceled {
 		return dnsResponse{}
@@ -1995,7 +2135,7 @@ func (a *Attachment) resolveFakeLocked(ctx context.Context, p *fakePool, e *fake
 	if fresh {
 		return fakeResolution{resolved: true, ttl: left}
 	}
-	addrs, ttl, code := a.resolveExit(ctx, x.Name)
+	addrs, ttl, code := a.resolveExit(ctx, x.Name, first)
 	var matches dnsMatches
 	if code == 0 {
 		matches = a.matchDNSAddresses(x, policy, first, addrs, version, true)
@@ -2033,13 +2173,16 @@ func (a *Attachment) freshFakeLocked(e *fakeEntry, now time.Time) bool {
 }
 
 // resolveExit resolves through the selected port and keeps the upstream TTL.
-func (a *Attachment) resolveExit(ctx context.Context, name string) ([]netip.Addr, time.Duration, dnsx.RCode) {
+func (a *Attachment) resolveExit(ctx context.Context, name string, d Decision) ([]netip.Addr, time.Duration, dnsx.RCode) {
 	ctx, cancel := timeshim.WithTimeout(ctx, a.m.clock, resolveTimeout)
 	defer cancel()
-	if a.end.OnResolve == nil {
+	if a.end.OnResolve == nil || closed(d.Done) {
 		return nil, 0, dnsx.RCodeServFail
 	}
-	addrs, ttl, err := a.end.OnResolve(ctx, name)
+	addrs, ttl, err := a.end.OnResolve(ctx, name, d.Target)
+	if closed(d.Done) {
+		return nil, 0, dnsx.RCodeServFail
+	}
 	if err = errors.Join(err, ctx.Err()); err != nil {
 		a.m.log.Debug("splitroute: exit-side resolution failed", "name", name, "err", err)
 		if errors.Is(err, ErrRefused) {
@@ -2082,7 +2225,7 @@ func (a *Attachment) local(parent context.Context, name string) ([]netip.Addr, d
 
 // routeHosts holds host routes into the device for addrs (real mode
 // tunnel names) and waits until they are installed.
-func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch uint64, name string, version uint64) ([]netip.Addr, uint64) {
+func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch uint64, name string, version uint64, d Decision) ([]netip.Addr, uint64) {
 	m := a.m
 	now := m.clock.Now()
 	m.mu.Lock()
@@ -2095,7 +2238,7 @@ func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch u
 		m.mu.Unlock()
 		return nil, 0
 	}
-	needed := a.addHostRoutesLocked(addrs, f, name, now)
+	needed := a.addHostRoutesLocked(addrs, f, name, now, d, epoch)
 	pending := a.receiptLocked(f, now).Generation < needed
 	m.mu.Unlock()
 	if pending {
@@ -2111,8 +2254,8 @@ func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch u
 	needed = a.routeFloor[familyIndex(f)]
 	return slices.DeleteFunc(addrs, func(ip netip.Addr) bool {
 		r, present := m.hosts[ip]
-		if !present || r.owner != a || r.generation > verified || !now.Before(r.until) ||
-			m.set.Matcher != nil && (r.name != name || r.floor != a.routeFloor[familyIndex(f)]) {
+		if !present || closed(d.Done) || r.owner != a || r.generation > verified || !now.Before(r.until) ||
+			!r.permits(name, d, now) || r.floor != a.routeFloor[familyIndex(f)] {
 			return true
 		}
 		needed = max(needed, r.generation)
@@ -2120,7 +2263,7 @@ func (a *Attachment) routeHosts(ctx context.Context, addrs []netip.Addr, epoch u
 	}), needed
 }
 
-func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name string, now time.Time) uint64 {
+func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name string, now time.Time, d Decision, epoch uint64) uint64 {
 	m := a.m
 	floor := a.routeFloor[familyIndex(f)]
 	needed := floor
@@ -2129,24 +2272,26 @@ func (a *Attachment) addHostRoutesLocked(addrs []netip.Addr, f Family, name stri
 		if a.isPeerLocked(ip) || m.set.Matcher != nil && slices.ContainsFunc(m.base.Exclude, func(p netip.Prefix) bool { return p.Contains(ip) }) {
 			continue
 		}
-		r, ok := m.hosts[ip]
-		if ok && r.owner != a && now.Before(r.until) {
+		r := m.realHostLocked(ip, now)
+		if !a.currentLocked(epoch) {
+			return 0
+		}
+		if r.owner == a && r.floor != floor {
+			m.hostCount -= r.count()
+			r.names = nil
+		}
+		if !m.recordHost(&r, name, d, now) {
 			continue
 		}
-		if !ok || r.owner != a {
-			if !ok && len(m.hosts) >= m.maxHosts {
-				continue
-			}
+		if r.owner != nil && r.owner != a {
+			m.hosts[ip] = r
+			continue
+		}
+		if r.owner != a {
 			r.generation, r.owner = m.gen+1, a
 			added = true
 		}
-		switch {
-		case !ok || r.floor != floor || !now.Before(r.until):
-			r.name, r.floor = name, floor
-		case r.name != name:
-			r.name = "" // the address no longer identifies an unambiguous name
-		}
-		r.until = now.Add(hostLife)
+		r.floor, r.epoch = floor, epoch
 		m.hosts[ip] = r
 		needed = max(needed, r.generation)
 	}
@@ -2178,6 +2323,15 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse, now
 	if !a.currentLocked(epoch) {
 		return false
 	}
+	if closed(response.decision.Done) {
+		return false
+	}
+	for _, ip := range response.direct {
+		h := a.m.hosts[ip]
+		if h.names != nil && a.m.hostCount < a.m.maxHosts && !h.permits(response.name, Decision{Action: Direct}, now) {
+			return false
+		}
+	}
 	if response.generation == 0 {
 		return true
 	}
@@ -2191,12 +2345,12 @@ func (a *Attachment) responseValidLocked(epoch uint64, response dnsResponse, now
 	if response.generation < floor || r.Generation < response.generation {
 		return false
 	}
-	if e := response.fake; e != nil && (m.pool == nil || m.pool.byAddr[e.addr] != e || e.owner != owner || !e.authorized() || !e.real.IsValid() || owner.isPeerLocked(e.real)) {
+	if e := response.fake; e != nil && (m.pool == nil || m.pool.byAddr[e.addr] != e || e.owner != owner || !e.authorized() || !e.late && (!e.real.IsValid() || owner.isPeerLocked(e.real))) {
 		return false
 	}
 	for _, ip := range response.hosts {
 		h, ok := m.hosts[ip]
-		if !ok || h.owner != owner || h.generation > r.Generation || !now.Before(h.until) || m.set.Matcher != nil && (h.name != response.name || h.floor != floor) {
+		if !ok || h.owner != owner || h.generation > r.Generation || !now.Before(h.until) || !h.permits(response.name, response.decision, now) || h.floor != floor {
 			return false
 		}
 	}

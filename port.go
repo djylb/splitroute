@@ -137,7 +137,7 @@ type ResolveFunc func(context.Context, string) ([]netip.Addr, time.Duration, err
 // ExchangeFunc sends one DNS query message and returns the whole response,
 // whose ID and question must be those of the query. It retries a truncated
 // response over TCP itself and must not keep or change the query.
-type ExchangeFunc func(ctx context.Context, query []byte) ([]byte, error)
+type ExchangeFunc func(ctx context.Context, query []byte, target any) ([]byte, error)
 
 // Port connects an attachment to a packet device and its route installer.
 // Watch for plans and push per-family RouteReceipts through Attachment.Ack,
@@ -147,13 +147,14 @@ type ExchangeFunc func(ctx context.Context, query []byte) ([]byte, error)
 // that leave them intact. Publish loss as soon as a verified route is lost.
 // Engine state locks are released before invoking the callbacks below.
 type Port struct {
-	// OnForward sends translated IP packets that entered through another port.
+	// OnForward sends translated packets from another port or a deferred lookup.
 	// It must enqueue or send promptly and borrow the packet only for the call.
-	OnForward func([]byte)
+	OnForward func(packet []byte, target any)
 	// OnSource selects a local address on this port for a redirected packet.
 	// Omit it when the ports share all local addresses.
-	OnSource  func(netip.Addr) netip.Addr
-	OnResolve ResolveFunc
+	OnSource func(netip.Addr) netip.Addr
+	// OnResolve and OnExchange must use the supplied Target when present.
+	OnResolve func(ctx context.Context, name string, target any) ([]netip.Addr, time.Duration, error)
 	// OnExchange answers questions for other records than addresses where
 	// OnResolve answers those for addresses. Only the records of the answer
 	// are passed on, without addresses: a client asks for them on its own, so

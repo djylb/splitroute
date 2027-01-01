@@ -26,18 +26,20 @@ const (
 
 // answerExchanged answers a question for other records than addresses with
 // what the port gets for it. version is the route generation of f.
-func (a *Attachment) answerExchanged(parent context.Context, q []byte, x dnsx.Query, p dnsPolicy, f Family, version uint64) dnsResponse {
+func (a *Attachment) answerExchanged(parent context.Context, q []byte, x dnsx.Query, p dnsPolicy, f Family, version uint64, d Decision) dnsResponse {
 	if version == 0 {
 		return reply(x, dnsx.RCodeServFail, nil)
 	}
 	ctx, cancel := timeshim.WithTimeout(parent, a.m.clock, resolveTimeout)
 	defer cancel()
-	raw, err := a.end.OnExchange(ctx, q)
+	raw, err := a.end.OnExchange(ctx, q, d.Target)
 	var got dnsx.Response
 	if err = errors.Join(err, ctx.Err()); err == nil {
 		got, err = dnsx.ParseResponse(raw, dnsx.Question{ID: x.ID, Name: x.Name, Type: x.Type})
 	}
 	select {
+	case <-d.Done:
+		return reply(x, dnsx.RCodeServFail, nil)
 	case <-p.binding.done: // withdrawn meanwhile; nil without a binding
 		return reply(x, dnsx.RCodeServFail, nil)
 	default:

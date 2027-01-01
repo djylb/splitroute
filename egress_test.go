@@ -99,7 +99,7 @@ type exitEnd struct {
 func addEnd(t *testing.T, m *splitroute.Engine, sc *lifecycle.Scope, cred int64, name string, no6 bool) *exitEnd {
 	t.Helper()
 	e := &exitEnd{inj: make(chan []byte, 4)}
-	resolve := func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+	resolve := func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 		if name == "denied" {
 			return nil, 0, splitroute.ErrRefused
 		}
@@ -150,7 +150,7 @@ func TestExitFamilyWithdrawnDuringResolution(t *testing.T) {
 	e := &exitEnd{inj: make(chan []byte, 1)}
 	e.i, err = m.Attach(sc, splitroute.Port{
 		ID: 1, Name: officePort,
-		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 			e.i.Ack(splitroute.IPv6, splitroute.RouteReceipt{})
 			return []netip.Addr{addr("2001:db8::7")}, time.Minute, nil
 		},
@@ -170,7 +170,7 @@ func TestExitFamilyWithdrawnDuringResolution(t *testing.T) {
 
 func checkWithdrawnFamilyAnswer(t *testing.T, m *splitroute.Engine, e *exitEnd) {
 	t.Helper()
-	if e.i.Outbound(query("example.com", dnsx.TypeAAAA)) != splitroute.Drop {
+	if packetVerdict(e.i.Outbound(query("example.com", dnsx.TypeAAAA))) != splitroute.Drop {
 		t.Fatal("DNS query escaped")
 	}
 	_, _, reply, valid := pkt.UDPPayload(e.next(t))
@@ -342,7 +342,7 @@ func checkIPv4OnlyExit(t *testing.T, m *splitroute.Engine, g *fakeGuard, home, o
 	}
 	home.verify(false)
 	v6 := tcp6(addr("fd00::2"), addr("2001:db8::99"))
-	if v := home.i.Outbound(v6); v != splitroute.Drop {
+	if v, _ := home.i.Outbound(v6); v != splitroute.Drop {
 		t.Fatal("IPv6 sent to an IPv4-only exit")
 	}
 	checkIPv6Unreachable(t, home.next(t))
@@ -366,10 +366,10 @@ func checkExitDNS(t *testing.T, home, office *exitEnd) {
 	// DNS to any resolver (here one on the local network) is answered
 	// from the exit side; the other end passes its packets untouched.
 	q := pkt.UDPPacket(netip.MustParseAddrPort("10.8.0.2:5353"), netip.MustParseAddrPort("192.168.1.1:53"), dnsQuery("example.com", dnsx.TypeAAAA))
-	if v := home.i.Outbound(append([]byte(nil), q...)); v != splitroute.Pass {
+	if v, _ := home.i.Outbound(append([]byte(nil), q...)); v != splitroute.Pass {
 		t.Fatal("the end not in use answered DNS")
 	}
-	if v := office.i.Outbound(q); v != splitroute.Drop {
+	if v, _ := office.i.Outbound(q); v != splitroute.Drop {
 		t.Fatal("DNS left for the channel")
 	}
 	src, _, payload, ok := pkt.UDPPayload(office.next(t))
@@ -575,7 +575,7 @@ func TestReadbackSurvivesUnrelatedPlanChanges(t *testing.T) {
 	port := addEnd(t, m, sc, 1, officePort, false)
 	original := port.i.Plan().Generation
 	v6 := tcp6(addr("fd00::2"), addr("2001:db8::99"))
-	if port.i.Outbound(v6) != splitroute.Pass {
+	if packetVerdict(port.i.Outbound(v6)) != splitroute.Pass {
 		t.Fatal("verified IPv6 was blocked")
 	}
 
@@ -603,7 +603,7 @@ func attemptUnverifiedHostRoute(t *testing.T, m *splitroute.Engine, a *splitrout
 		t.Fatal(err)
 	}
 	updated := a.Plan().Generation
-	if updated <= original || a.Outbound(v6) != splitroute.Pass || m.Exits().State != splitroute.ExitUp {
+	if updated <= original || packetVerdict(a.Outbound(v6)) != splitroute.Pass || m.Exits().State != splitroute.ExitUp {
 		t.Fatalf("host route invalidated existing routes at generation %d", updated)
 	}
 	splitroute.AdvanceForTest(a, updated)
@@ -643,11 +643,11 @@ func checkReadbackAfterPolicyChange(t *testing.T, m *splitroute.Engine, a *split
 	if err := m.SetPolicy(policy); err != nil {
 		t.Fatal(err)
 	}
-	if state := m.Exits().Items[0]; state.IPv4 || !state.IPv6 || a.Outbound(v6) != splitroute.Pass {
+	if state := m.Exits().Items[0]; state.IPv4 || !state.IPv6 || packetVerdict(a.Outbound(v6)) != splitroute.Pass {
 		t.Fatalf("IPv4 policy change affected the wrong receipts: %+v", state)
 	}
 	a.Ack(splitroute.IPv6, splitroute.RouteReceipt{})
-	if a.Outbound(v6) != splitroute.Drop {
+	if packetVerdict(a.Outbound(v6)) != splitroute.Drop {
 		t.Fatal("IPv6 route survived withdrawal")
 	}
 }

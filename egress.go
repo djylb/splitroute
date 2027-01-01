@@ -187,14 +187,22 @@ type RuleStatus struct {
 	NeedsASN                  bool // IP-ASN rules are present
 }
 
-// RuleStatus reports what the current policy compiled.
+// RuleStatus reports compiled rules and live shared-address conflicts.
 func (m *Engine) RuleStatus() RuleStatus {
+	now := m.clock.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.rules.builtin == nil {
-		return RuleStatus{}
+	var status RuleStatus
+	if m.rules.builtin != nil {
+		status = m.rules.builtin.Status()
 	}
-	return m.rules.builtin.Status()
+	if m.sharedConflictLocked(now) {
+		status.Skipped = append(status.Skipped, SharedAddressConflict)
+	}
+	if m.hostLimited && m.hostCount >= m.maxHosts {
+		status.Skipped = append(status.Skipped, HostNameLimit)
+	}
+	return status
 }
 
 // SetTransportPeers changes the physical-path exceptions and publishes a
@@ -222,7 +230,7 @@ func (m *Engine) SetTransportPeers(peers []netip.AddrPort) error {
 		for _, peer := range peers {
 			ip := peer.Addr()
 			m.peerIPs[ip] = struct{}{}
-			delete(m.hosts, ip)
+			m.deleteHostLocked(ip)
 		}
 		m.hook.Store(m.needsPacketHookLocked(m.viaLocked()))
 		m.changeBaseLocked()

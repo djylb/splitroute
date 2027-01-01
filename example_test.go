@@ -18,7 +18,7 @@ func Example() {
 	defer cancel()
 	scope := lifecycle.New(ctx, lifecycle.CancelOnError())
 	defer func() { scope.Close(nil); <-scope.Finished() }()
-	resolve := func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+	resolve := func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 		return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, time.Minute, nil
 	}
 

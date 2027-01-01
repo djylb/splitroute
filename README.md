@@ -16,6 +16,8 @@ What sets it apart from adding routes for resolved names:
 
 - An answer that needs a route is held until you confirm that the route is installed, so the first connection does not miss the tunnel.
 - With fake addresses, two names on the same server address can take different ways.
+- Real addresses can be shared when the names agree on action and destination. Conflicting rules are reported as `SharedAddressConflict` in `RuleStatus().Skipped`. A transport-dependent decision is checked for the packet's port and protocol. The engine caches eight results per conditional address and invalidates them when its names or policy change.
+- `Config.MaxHostRoutes` limits the total number of live real name/address associations (default 65,536, ten minutes per association). Any address can use the entire budget. At capacity, direct answers and protected answers matching a known unconditional decision still work. An unverifiable protected answer omits that address and reports `HostNameLimit`.
 - It catches DNS over UDP and TCP in the packets themselves and applies the same rules to both.
 - It opens no device and touches no system setting, so all of it can be tested without privileges.
 
@@ -62,7 +64,7 @@ fmt.Println(slices.Contains(port.Plan().Routes(), netip.MustParsePrefix("192.0.2
 Then connect the attachment to your device:
 
 1. In the callback of `Watch`, install the routes of `Plan()`, read them back and report the result with `Ack`.
-2. Give every packet from the device to `Outbound`, and every packet for the device to `Inbound`. Send it on only if the verdict is `Pass`.
+2. Give every packet from the device to `Outbound`, and every packet for the device to `Inbound`. Send it on only if the verdict is `Pass`, honoring the optional target returned by `Outbound`.
 
 The [package documentation](https://pkg.go.dev/github.com/djylb/splitroute) goes through this in detail, also for several tunnels on one device.
 

@@ -249,7 +249,7 @@ func newHarness(t *testing.T, s splitroute.Settings, onQuery dnsx.Handler) *harn
 		t.Fatal(err)
 	}
 	h := &harness{m: m, clock: clk, inj: make(chan []byte, 8), asked: make(chan string, 8), routes: make(chan splitroute.Plan, 8)}
-	resolve := func(_ context.Context, name string) ([]netip.Addr, time.Duration, error) {
+	resolve := func(_ context.Context, name string, _ any) ([]netip.Addr, time.Duration, error) {
 		h.asked <- name
 		switch name {
 		case databaseName:
@@ -310,7 +310,7 @@ func (h *harness) askWire(t *testing.T, name string, typ dnsx.Type) []byte {
 
 func (h *harness) askEndpoint(t *testing.T, from, to netip.AddrPort, q []byte) []byte {
 	t.Helper()
-	if v := h.a.Outbound(pkt.UDPPacket(from, to, q)); v != splitroute.Drop {
+	if v, _ := h.a.Outbound(pkt.UDPPacket(from, to, q)); v != splitroute.Drop {
 		t.Fatalf("DNS query to %v passed to the channel", to)
 	}
 	var b []byte
@@ -449,7 +449,7 @@ func checkFakeIPTranslation(t *testing.T, a *splitroute.Attachment) {
 	t.Helper()
 	local := netip.MustParseAddrPort("10.8.0.2:40000")
 	syn := tcp(local, netip.MustParseAddrPort("198.18.0.2:443"))
-	if a.Outbound(syn) != splitroute.Pass {
+	if packetVerdict(a.Outbound(syn)) != splitroute.Pass {
 		t.Fatal("flow to the fake address dropped")
 	}
 	if f, _ := pkt.FlowOf(syn); f.Dst != netip.MustParseAddrPort("10.1.2.3:443") {
@@ -462,11 +462,11 @@ func checkFakeIPTranslation(t *testing.T, a *splitroute.Attachment) {
 		t.Fatalf("reply from %v", f.Src)
 	}
 	checkSums(t, reply)
-	if a.Outbound(tcp(local, netip.MustParseAddrPort("198.18.0.77:443"))) != splitroute.Drop {
+	if packetVerdict(a.Outbound(tcp(local, netip.MustParseAddrPort("198.18.0.77:443")))) != splitroute.Drop {
 		t.Fatal("unmapped fake address left")
 	}
 	other := tcp(local, netip.MustParseAddrPort("10.50.1.1:80"))
-	if a.Outbound(other) != splitroute.Pass {
+	if packetVerdict(a.Outbound(other)) != splitroute.Pass {
 		t.Fatal("plain traffic dropped")
 	}
 	if f, _ := pkt.FlowOf(other); f.Dst.Addr() != addr("10.50.1.1") {
@@ -488,7 +488,7 @@ func TestRealModeHostRoutes(t *testing.T) {
 	if !slices.Contains(p.Extra, pfx("10.7.0.9/32")) || !slices.Contains(p.Extra, pfx("198.18.0.1/32")) || !slices.Contains(p.Include, pfx("10.9.0.0/16")) {
 		t.Fatalf("plan %+v", p)
 	}
-	if h.a.Outbound(tcp(netip.MustParseAddrPort("10.8.0.2:1"), netip.MustParseAddrPort("10.9.1.1:80"))) != splitroute.Drop {
+	if packetVerdict(h.a.Outbound(tcp(netip.MustParseAddrPort("10.8.0.2:1"), netip.MustParseAddrPort("10.9.1.1:80")))) != splitroute.Drop {
 		t.Fatal("reject range passed")
 	}
 	checkHostRouteExpiryAndReload(t, h)
@@ -594,18 +594,18 @@ func checkInjectedFlows(t *testing.T, a *splitroute.Attachment, dst, realIP neti
 	src := netip.MustParseAddrPort("10.8.0.2:40000")
 	target := netip.AddrPortFrom(dst, port)
 	allowed := tcp(src, target)
-	if a.Outbound(allowed) != splitroute.Pass {
+	if packetVerdict(a.Outbound(allowed)) != splitroute.Pass {
 		t.Fatal("matching flow was rejected")
 	}
 	if flow, ok := pkt.FlowOf(allowed); !ok || flow.Dst != netip.AddrPortFrom(realIP, port) {
 		t.Fatalf("allowed destination = %v", flow.Dst)
 	}
 	checkSums(t, allowed)
-	if got := <-calls; got != (splitroute.MatchInput{Domain: databaseName, IP: realIP, Port: port, Protocol: pkt.ProtoTCP}) {
+	if got := <-calls; got != (splitroute.MatchInput{Ingress: officePort, Domain: databaseName, IP: realIP, Port: port, Protocol: pkt.ProtoTCP}) {
 		t.Fatalf("flow attributes: %+v", got)
 	}
 	for _, b := range [][]byte{tcp(src, netip.AddrPortFrom(dst, 80)), pkt.UDPPacket(src, target, nil)} {
-		if a.Outbound(b) != splitroute.Drop {
+		if packetVerdict(a.Outbound(b)) != splitroute.Drop {
 			t.Fatal("flow with the wrong port or protocol escaped")
 		}
 		<-calls
@@ -614,10 +614,10 @@ func checkInjectedFlows(t *testing.T, a *splitroute.Attachment, dst, realIP neti
 		}
 	}
 	ipOnly := addr("10.50.0.1")
-	if a.Outbound(tcp(src, netip.AddrPortFrom(ipOnly, 443))) != splitroute.Pass {
+	if packetVerdict(a.Outbound(tcp(src, netip.AddrPortFrom(ipOnly, 443)))) != splitroute.Pass {
 		t.Fatal("IP-only flow was rejected")
 	}
-	if got := <-calls; got != (splitroute.MatchInput{IP: ipOnly, Port: 443, Protocol: pkt.ProtoTCP}) {
+	if got := <-calls; got != (splitroute.MatchInput{Ingress: officePort, IP: ipOnly, Port: 443, Protocol: pkt.ProtoTCP}) {
 		t.Fatalf("IP-only attributes: %+v", got)
 	}
 }
@@ -867,7 +867,7 @@ func TestDNSListenUDPEndpoints(t *testing.T) {
 		}
 	}
 	for _, endpoint := range []netip.AddrPort{parse("192.0.2.53:53"), parse("192.0.2.54:54")} {
-		if got := h.a.Outbound(pkt.UDPPacket(from4, endpoint, dnsQuery(directName, dnsx.TypeA))); got != splitroute.Pass {
+		if got, _ := h.a.Outbound(pkt.UDPPacket(from4, endpoint, dnsQuery(directName, dnsx.TypeA))); got != splitroute.Pass {
 			t.Fatalf("unconfigured endpoint %v: %v", endpoint, got)
 		}
 	}
@@ -890,7 +890,7 @@ func TestDNSListenReload(t *testing.T) {
 	}
 	policy.DNSListen[0] = old
 	q := dnsQuery(directName, dnsx.TypeA)
-	if got := h.a.Outbound(pkt.UDPPacket(from, old, q)); got != splitroute.Pass {
+	if got, _ := h.a.Outbound(pkt.UDPPacket(from, old, q)); got != splitroute.Pass {
 		t.Fatalf("removed endpoint verdict = %v", got)
 	}
 	h.askEndpoint(t, from, next, q)
@@ -902,7 +902,7 @@ func TestDNSListenReload(t *testing.T) {
 	if len(h.a.Plan().DNS) != 0 || len(h.a.Plan().Extra) != 0 || len(h.m.Settings().DNSEndpoints()) != 0 {
 		t.Fatalf("DNSOff plan = %+v, endpoints = %v", h.a.Plan(), h.m.Settings().DNSEndpoints())
 	}
-	if got := h.a.Outbound(pkt.UDPPacket(from, next, q)); got != splitroute.Pass {
+	if got, _ := h.a.Outbound(pkt.UDPPacket(from, next, q)); got != splitroute.Pass {
 		t.Fatalf("DNSOff endpoint verdict = %v", got)
 	}
 }
@@ -1004,3 +1004,5 @@ func TestPolicyOnlyLoadsCursorForNewPool(t *testing.T) {
 		t.Fatalf("failed pool activation: %v, policy %+v", err, m.Settings())
 	}
 }
+
+func packetVerdict(v splitroute.Verdict, _ any) splitroute.Verdict { return v }

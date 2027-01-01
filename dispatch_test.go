@@ -110,21 +110,21 @@ func TestSharedDeviceFakeIPBindingAndWithdrawal(t *testing.T) {
 		exit := attachDispatchPort(t, engine, sc, splitroute.Port{Name: exitPort, OnInject: func(b []byte) { replies <- b }})
 		second := attachDispatchPort(t, engine, sc, splitroute.Port{Name: secondPort,
 			Claims: splitroute.Claims{Suffix: []string{"example", corpSuffix}},
-			OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+			OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 				return []netip.Addr{addr("192.0.2.30")}, time.Minute, nil
 			},
 		})
 		first := attachDispatchPort(t, engine, sc, splitroute.Port{Name: firstPort,
 			Claims: splitroute.Claims{Suffix: []string{"CORP.Example."}},
-			OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+			OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 				return []netip.Addr{target.Addr()}, time.Minute, nil
 			},
-			OnForward: func(b []byte) { packets <- slices.Clone(b) },
+			OnForward: func(b []byte, _ any) { packets <- slices.Clone(b) },
 			OnSource:  func(netip.Addr) netip.Addr { return firstSource },
 		})
 		ask := func() netip.Addr {
 			t.Helper()
-			if got := exit.Outbound(query("db.corp.example", dnsx.TypeA)); got != splitroute.Drop {
+			if got, _ := exit.Outbound(query("db.corp.example", dnsx.TypeA)); got != splitroute.Drop {
 				t.Fatalf("outbound DNS = %v", got)
 			}
 			synctest.Wait()
@@ -144,7 +144,7 @@ func TestSharedDeviceFakeIPBindingAndWithdrawal(t *testing.T) {
 		fake := ask()
 		fakeDst := netip.AddrPortFrom(fake, target.Port())
 		for _, ingress := range []*splitroute.Attachment{exit, second} {
-			if got := ingress.Outbound(tcp(src, fakeDst)); got != splitroute.Drop {
+			if got, _ := ingress.Outbound(tcp(src, fakeDst)); got != splitroute.Drop {
 				t.Fatalf("duplicate send on ingress: %v", got)
 			}
 			synctest.Wait()
@@ -169,7 +169,7 @@ func TestSharedDeviceFakeIPBindingAndWithdrawal(t *testing.T) {
 			t.Fatalf("reverse translation = %+v", f)
 		}
 		first.Close()
-		if exit.Outbound(tcp(src, fakeDst)) != splitroute.Drop || first.Inbound(reply()) != splitroute.Drop {
+		if packetVerdict(exit.Outbound(tcp(src, fakeDst))) != splitroute.Drop || first.Inbound(reply()) != splitroute.Drop {
 			t.Fatal("withdrawn fake flow passed")
 		}
 		if replacement := ask(); replacement == fake {
@@ -228,10 +228,10 @@ func checkQueuedForward(t *testing.T, change string) {
 	var ports []uint16
 	owner := attachDispatchPort(t, engine, sc, splitroute.Port{
 		Name: labPort, Claims: splitroute.Claims{Suffix: []string{databaseName}},
-		OnResolve: func(context.Context, string) ([]netip.Addr, time.Duration, error) {
+		OnResolve: func(context.Context, string, any) ([]netip.Addr, time.Duration, error) {
 			return []netip.Addr{addr("192.0.2.20")}, time.Minute, nil
 		},
-		OnForward: func(packet []byte) {
+		OnForward: func(packet []byte, _ any) {
 			flow, _ := pkt.FlowOf(packet)
 			ports = append(ports, flow.Dst.Port())
 			<-resume
@@ -312,7 +312,7 @@ func TestTransportPeerTraffic(t *testing.T) {
 				before := a.Plan()
 				for _, packet := range [][]byte{pkt.UDPPacket(netip.AddrPortFrom(src.Addr(), 1235), dst, nil), pkt.UDPPacket(src, netip.AddrPortFrom(dst.Addr(), 80), nil)} {
 					reply = nil
-					if a.Outbound(packet) != splitroute.Drop {
+					if packetVerdict(a.Outbound(packet)) != splitroute.Drop {
 						t.Fatal("peer traffic escaped")
 					}
 					synctest.Wait()
@@ -320,7 +320,7 @@ func TestTransportPeerTraffic(t *testing.T) {
 						t.Fatal("expected a rejection with unchanged routes")
 					}
 				}
-				if a.Outbound(pkt.UDPPacket(src, dst, nil)) != splitroute.Drop || a.Plan().Active() {
+				if packetVerdict(a.Outbound(pkt.UDPPacket(src, dst, nil))) != splitroute.Drop || a.Plan().Active() {
 					t.Fatal("transport reentry did not withdraw routes")
 				}
 			})
